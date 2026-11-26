@@ -198,8 +198,12 @@
                 <code>diameter: "4mm"</code>, <code>x_max: "1200mm"</code>, <code>width: "0.25in"</code>, or a
                 fraction like <code>"1/8"</code>. Supported units: <code>in</code>/<code>"</code>,
                 <code>mm</code>, <code>cm</code>, <code>m</code>, <code>ft</code>/<code>'</code>, <code>yd</code>.
-                A plain number (no unit) is inches. Non-dimension values (feed rates, RPM, angles, ratios) are
-                always plain numbers.
+                A plain number (no unit) is inches. Feed rates are inches per minute as plain numbers, or can
+                carry a unit the same way: <code>feed_rate: "1500mm/min"</code> (also <code>mm/s</code>,
+                <code>m/min</code>, <code>ipm</code>). Other values (RPM, angles, ratios) are always plain
+                numbers. <strong>Metric shop?</strong> Put a unit on every length and feed rate so nothing is
+                read as inches by mistake. To get metric (<code>G21</code>) programs, set
+                <code>output_units: "mm"</code> in the machine's <code>gcode:</code> block.
             </div>
         </div>
 

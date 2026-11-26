@@ -812,15 +812,16 @@
       ['dragover', 'dragenter'].forEach(function (ev) { dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); }); });
       ['dragleave', 'drop'].forEach(function (ev) { dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('drag'); }); });
       dz.addEventListener('drop', function (e) { if (e.dataTransfer.files[0]) uploadDxf(e.dataTransfer.files[0]); });
-      // A file dropped anywhere else (including a locked, inert Parts quadrant in guided
-      // mode) must not fall through to the browser, which would open the DXF in this
-      // tab and throw away the whole job.
-      ['dragover', 'drop'].forEach(function (ev) {
-        document.addEventListener(ev, function (e) {
-          if (!e.target.closest || !e.target.closest('#dropzone')) e.preventDefault();
-        });
-      });
     }
+    // A file dropped anywhere but the dropzone (a locked, inert Parts quadrant in guided
+    // mode, or anywhere in the Onshape panel, which has no dropzone) must not fall
+    // through to the browser, which would open the file in this tab or iframe and throw
+    // away the whole job.
+    ['dragover', 'drop'].forEach(function (ev) {
+      document.addEventListener(ev, function (e) {
+        if (!e.target.closest || !e.target.closest('#dropzone')) e.preventDefault();
+      });
+    });
     updatePartsModeNote();
   }
 

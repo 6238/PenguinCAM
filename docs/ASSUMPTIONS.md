@@ -102,7 +102,11 @@ list of strings, a single string, or null, `output_units` accepts `inch`/`mm` (a
 `in`/`inches`/`imperial`/`G20` and `millimeters`/`metric`/`G21`); any other type or value
 is ignored in favor of the profile value.
 
-**`output_units` — metric programs.** `inch` (the default, every profile) emits the
+**`output_units` — metric programs.** Not tied to any controller: any machine may set
+it, and a controller profile may ship `mm` as its default (a machine can still override
+it back). A metric-only shop should also write its config in metric: every length and
+feed rate accepts a unit (`x_max: "1200mm"`, `feed_rate: "1500mm/min"`), since a bare
+number is inches / IPM. `inch` (the default, every built-in profile) emits the
 historical `G20` program. `mm` emits the *same* program converted to millimeters as it
 leaves `finalize_gcode()` (`gcode_hygiene.convert_program_to_mm`): `G20` becomes `G21`,
 every length word (`X Y Z I J K R Q`) and the feed (`F`, in/min to mm/min) is multiplied

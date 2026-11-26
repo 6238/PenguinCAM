@@ -7,6 +7,12 @@
 # - Machine-specific dimensions, tooling, and preferences
 #
 # All values are optional - any missing values will use Team 6238 defaults.
+#
+# UNITS: plain numbers are inches (lengths) and inches per minute (feed rates). Any
+# length or feed rate may carry a unit instead - quote it: x_max: "600mm",
+# diameter: "4mm", feed_rate: "1500mm/min" (also mm/s, m/min, ipm). Metric shop? Put a
+# unit on every length and feed so nothing is read as inches by mistake. For metric
+# G21 programs, set output_units: "mm" in the machine's gcode: block (see below).
 
 # =============================================================================
 # CONFIG VERSION AND DEFAULT MACHINE
@@ -79,6 +85,9 @@ machines:
       #   allowed_words: null             # list (or space/comma-separated string) of allowed
       #                                   # G/M/S/T words; offending words FAIL generation;
       #                                   # null = no check, empty list = fail closed
+      #   output_units: "inch"            # "mm" -> metric G21 programs, for any controller
+      #                                   # that is mm-only or that you run in mm
+      #                                   # (e.g. EPL-4F boxes bought before Mar 2021)
 
     # Default tooling for this machine
     default_tool:
@@ -357,8 +366,11 @@ machines:
   # Set spindle speed at the controller (no S word). With no G4 available, spin-up is
   # gated by an extra "M0 ; Wait for spindle to reach speed, then press START" line
   # after each spindle-on - press START again once the spindle is at speed.
-  # INCH MODE: PenguinCAM output is inches - set controller parameter #115 to "in";
-  # EPL boxes purchased before Mar 2021 do not support inch and cannot run it.
+  # UNITS: PenguinCAM output is inches by default - set controller parameter #115 to "in".
+  # EPL boxes purchased before Mar 2021 do not support inch: for those, add
+  #   gcode:
+  #     output_units: "mm"
+  # under `machine:` below to get metric G21 programs, and leave #115 on mm.
   # -------------------------------------------------------------------------
   omio_epl:
     name: "Omio router with EPL-4F controller"

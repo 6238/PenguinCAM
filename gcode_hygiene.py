@@ -180,10 +180,13 @@ def convert_program_to_mm(lines: Sequence[str]) -> List[str]:
                 f'Cannot convert to millimeters: line {n} is already metric (G21): "{line}".')
         if 20 in gs:
             saw_g20 = True
-        if not saw_g20 and any(letter in 'XYZ' for letter, _ in words):
+        # ANY word the converter would scale (positions, arc centers, R/Q, feed) is in
+        # undefined units before the first G20, so scaling it would be a guess.
+        if not saw_g20 and any(letter in _LENGTH_LETTERS or letter in _FEED_LETTERS
+                               for letter, _ in words):
             raise GCodeUnitsError(
-                f'Cannot convert to millimeters: line {n} moves an axis before the '
-                f'program sets G20: "{line}".')
+                f'Cannot convert to millimeters: line {n} uses a length or feed word '
+                f'before the program sets G20: "{line}".')
     if not saw_g20:
         raise GCodeUnitsError('Cannot convert to millimeters: the program never sets G20.')
 

@@ -106,10 +106,15 @@ def normalize_doc_units(doc, target='inch'):
     if target not in TARGET_UNIT_CODES:
         raise ValueError(f"Unsupported target unit: {target!r}")
     target_code = TARGET_UNIT_CODES[target]
+    raw = doc.header.get('$INSUNITS', 0)
     try:
-        code = int(doc.header.get('$INSUNITS', 0) or 0)
+        code = int(raw or 0)
     except (TypeError, ValueError):
-        code = 0
+        # Declared but unreadable: not the same as "no unit". Treating it as unitless
+        # would silently assume inches, so refuse instead.
+        raise DxfUnitsError(
+            f"DXF has an unreadable unit setting (INSUNITS={raw!r}). Re-export the DXF "
+            f"in inches or millimeters.") from None
 
     if code == 0:
         return DxfUnits(code=0, name='unitless', factor=1.0, assumed=True)

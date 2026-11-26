@@ -2041,6 +2041,10 @@ def onshape_export_face():
         # no parallel faces). 400, not 502 -- see the note above about Cloudflare.
         log(f"[EXPORT] multilayer failed: {e}")
         return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # The export declared a unit we can't convert: user-facing, like the other routes.
+        log(f"[EXPORT] DXF units: {e}")
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         log(traceback.format_exc())
         return jsonify({'error': f'Face export failed: {str(e)}'}), 500

@@ -143,6 +143,19 @@ def sanitize_filename_base(name: str, fallback: str = "output") -> str:
     return cleaned if cleaned else fallback
 
 
+def comment_safe(text) -> str:
+    """Make user text (machine/controller/part names) safe inside a ( ) G-code comment.
+
+    A nested paren ends the comment early and square brackets are forbidden in comments
+    (CLAUDE.md G-code rules), so "Omio X8 (2200)" becomes "Omio X8, 2200" - the same
+    flattening the runtime scrubber applies. (This used to swap parens for brackets,
+    which strict mode rejects and the scrubber then silently stripped.)
+    """
+    s = re.sub(r'\s*\(\s*', ', ', str(text))
+    s = s.replace(')', '').replace('[', '').replace(']', '')
+    return re.sub(r'\s{2,}', ' ', s).strip(' ,')
+
+
 def build_output_filename(suggested_filename: str, timestamp: str, fallback: str = "output") -> str:
     """Build the '<name>_<timestamp>.nc' output filename, sanitizing the (possibly CAD- or
     user-supplied) name so it is safe to write to disk and serve. Single chokepoint shared
@@ -1890,8 +1903,8 @@ class FRCPostProcessor:
         gcode.append("")
 
         # Machine info (sanitize to avoid nested parentheses in G-code comments)
-        machine_name = self.machine_name.replace('(', '[').replace(')', ']')
-        controller = self.machine_controller.replace('(', '[').replace(')', ']')
+        machine_name = comment_safe(self.machine_name)
+        controller = comment_safe(self.machine_controller)
 
         gcode.append(f"(Machine: {machine_name})")
         gcode.append(f"(Controller: {controller})")
@@ -5861,7 +5874,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         py = pj.get('place_y', 0.0)
         rot = pj.get('rotation', 0)
         # Sanitize the name for a comment (no nested parens, ASCII only).
-        safe_name = str(name).replace('(', '[').replace(')', ']')
+        safe_name = comment_safe(name)
         return f"(--- PART {i}: {safe_name} @ X{px:.4f} Y{py:.4f} ROT {rot:g} deg ---)"
 
     def _emit_phase(section_title, phase_key):

@@ -85,15 +85,59 @@ def parse_length(value):
     return number * factor
 
 
+# Leaf keys whose values are feed RATES. Like lengths, a bare number keeps its historical
+# meaning (inches per minute), but a string may carry a unit so a metric shop can write
+# what it means: "1500mm/min", "25 mm/s", "75ipm". Without this, a metric team writing
+# feed_rate: 1500 (meaning mm/min) silently got 1500 IPM - 25x too fast.
+RATE_KEYS = frozenset({
+    'feed_rate', 'ramp_feed_rate', 'plunge_rate', 'traverse_rate', 'approach_rate',
+})
+
+# Rate unit -> inches per minute. Spaces are removed before lookup ("mm / min" works).
+_RATE_TO_IPM = {
+    '': 1.0, 'ipm': 1.0, 'in/min': 1.0, 'inch/min': 1.0, 'inches/min': 1.0, '"/min': 1.0,
+    'ips': 60.0, 'in/s': 60.0, 'in/sec': 60.0,
+    'mm/min': 1 / 25.4, 'mmpm': 1 / 25.4, 'mm/s': 60 / 25.4, 'mm/sec': 60 / 25.4,
+    'cm/min': 1 / 2.54, 'm/min': 1 / 0.0254, 'm/s': 60 / 0.0254,
+    'ft/min': 12.0, 'fpm': 12.0,
+}
+
+
+def parse_rate(value):
+    """Parse a possibly-unit-bearing feed rate into inches per minute, or None.
+
+    Numbers pass through as IPM (backward compatible). Strings may carry a unit such as
+    "1500mm/min", "25 mm/s", "75ipm", "75 in/min". Only positive rates are valid.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        rate = float(value)
+    else:
+        m = _DECIMAL_RE.match(str(value).strip().lower())
+        if not m:
+            return None
+        factor = _RATE_TO_IPM.get(m.group(2).replace(' ', ''))
+        if factor is None:
+            return None
+        rate = float(m.group(1)) * factor
+    return rate if rate > 0 else None
+
+
 def _normalize_lengths(node):
-    """Recursively convert unit-string length values (on LENGTH_KEYS) to inch floats,
-    in place. Numbers and non-length strings are left untouched."""
+    """Recursively convert unit-string length values (on LENGTH_KEYS) to inch floats and
+    unit-string feed rates (on RATE_KEYS) to IPM floats, in place. Numbers and other
+    strings are left untouched."""
     if isinstance(node, dict):
         for key, value in node.items():
             if isinstance(value, (dict, list)):
                 _normalize_lengths(value)
             elif isinstance(value, str) and key in LENGTH_KEYS:
                 parsed = parse_length(value)
+                if parsed is not None:
+                    node[key] = parsed
+            elif isinstance(value, str) and key in RATE_KEYS:
+                parsed = parse_rate(value)
                 if parsed is not None:
                     node[key] = parsed
     elif isinstance(node, list):
@@ -1112,8 +1156,11 @@ CONFIG_TEMPLATE = """# PenguinCAM Team Configuration
 # UNITS: Dimensions default to inches, but you may add a unit to any dimension
 # value (quote it so YAML reads it as text): e.g. diameter: "4mm", x_max: "600mm",
 # width: "0.25in", or a fraction like "1/8". Supported units: in/", mm, cm, m, ft/', yd.
-# A plain number (no quotes/unit) is inches. Non-dimension values (feed rates, RPM,
-# angles, ratios) are always plain numbers.
+# A plain number (no quotes/unit) is inches. Feed rates are IPM as plain numbers, or
+# may carry a unit the same way: feed_rate: "1500mm/min" (also mm/s, m/min, ipm,
+# in/min). Metric shop? Write units on every length and feed so nothing is read as
+# inches by mistake. Other values (RPM, angles, ratios) are always plain numbers.
+# Program OUTPUT units are separate: see machine.gcode.output_units below.
 
 # =============================================================================
 # TEAM INFORMATION
@@ -1178,8 +1225,9 @@ machine:
   #   g53_park: true               # false -> never emit G53, even with park_position
   #   allowed_words: null          # list (or space/comma-separated string) of allowed G/M/S/T
   #                                # words; offending words FAIL generation; null = no check
-  #   output_units: "inch"         # "mm" -> metric G21 programs, for controllers that can't
-  #                                # run inch (Omio EPL-4F boxes bought before March 2021)
+  #   output_units: "inch"         # "mm" -> metric G21 programs, for any controller that is
+  #                                # mm-only or that you run in mm (e.g. Omio EPL-4F boxes
+  #                                # bought before March 2021)
 
 # =============================================================================
 # GENERAL MACHINING PREFERENCES

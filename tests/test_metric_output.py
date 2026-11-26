@@ -186,6 +186,14 @@ class TestConverter(unittest.TestCase):
             convert_program_to_mm(['G0 X1', 'G20'])              # motion before G20
         with self.assertRaises(GCodeUnitsError):
             convert_program_to_mm(['G20', 'G21'])                # mixed
+        # Any scaled word before G20 is in undefined units - arc centers and feed too,
+        # not just X/Y/Z (found in review).
+        for early in ('G2 I1 J0', 'G1 F75', 'G83 R0.1 Q0.05'):
+            with self.subTest(early=early), self.assertRaises(GCodeUnitsError):
+                convert_program_to_mm([early, 'G20'])
+        # Unitless words before G20 are fine (modal setup, spindle).
+        self.assertEqual(['G17', 'S18000 M3', 'G21'],
+                         convert_program_to_mm(['G17', 'S18000 M3', 'G20']))
 
     def test_finalize_default_is_untouched(self):
         prog = ['G20  ; Inches', 'G1 X1 F75']
@@ -266,6 +274,168 @@ class TestEveryProgramShape(unittest.TestCase):
         self.assertIn('G21  ; Millimeters', g)
         self.assertNotIn('G20', ''.join(t for l in g.splitlines()
                                         for c, t in _split_code_and_comments(l) if c))
+
+
+class TestNamesInComments(unittest.TestCase):
+    """User text in comments: parens used to become [brackets], which the G-code rules
+    forbid (strict mode rejected the program; production silently stripped them)."""
+
+    def test_comment_safe(self):
+        from frc_cam_postprocessor import comment_safe
+        self.assertEqual('Omio X8, 2200', comment_safe('Omio X8 (2200)'))
+        self.assertEqual('bracket, v2, final', comment_safe('bracket (v2) (final)'))
+        self.assertEqual('a b', comment_safe('a [b]'))
+        self.assertEqual('Generic CNC Router', comment_safe('Generic CNC Router'))
+
+    def test_parenthesized_names_generate_in_strict_mode(self):
+        cfg = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'machine': {'name': 'Omio X8 (2200)', 'controller': 'Mach4 (Hobby)'}}}})
+        g = flat(cfg)   # strict mode (tests/__init__.py) raises on any bad comment
+        self.assertIn('(Machine: Omio X8, 2200)', g)
+        self.assertIn('(Controller: Mach4, Hobby)', g)
+        parts = []
+        for name in ('bracket (v2)', 'plate [rev B]'):
+            phases = _prepared(cfg).generate_part_phases()
+            parts.append({'name': name, 'place_x': 0.0 if not parts else 4.5, 'place_y': 0.0,
+                          'rotation': 0, 'interior': phases['interior'],
+                          'perimeter': phases['perimeter'], 'tab_removal': phases['tab_removal']})
+        job_g = assemble_job_gcode(parts, header_pp=_pp(cfg), timestamp=TS).gcode
+        self.assertIn('PART 1: bracket, v2 @', job_g)
+        self.assertIn('PART 2: plate rev B @', job_g)
+
+
+class TestSimulatorOnConvertedPrograms(unittest.TestCase):
+    """gcode_sim reads tool/material sizes from comments, which stay in inches in a
+    converted program while the coordinates are mm (found in review)."""
+
+    def test_header_sizes_follow_the_coordinates(self):
+        inch_meta = parse_header_metadata(flat(_cfg('Omio EPL-4F')))
+        mm_meta = parse_header_metadata(flat(_cfg('Omio EPL-4F', 'mm')))
+        self.assertEqual('inch', inch_meta['units'])
+        self.assertEqual('mm', mm_meta['units'])
+        for key in ('tool_diameter', 'material_thickness', 'material_top'):
+            self.assertIn(key, inch_meta)
+            self.assertAlmostEqual(mm_meta[key], inch_meta[key] * 25.4, places=6, msg=key)
+
+    def test_simulated_removal_matches(self):
+        """Same part simulated from the inch and mm programs removes the same material."""
+        from gcode_sim import simulate
+        hi = simulate(flat(_cfg('Omio EPL-4F')), res=0.02)
+        hm = simulate(flat(_cfg('Omio EPL-4F', 'mm')), res=0.02 * 25.4)
+        cut_i = (hi.z < hi.material_top - 1e-6).sum()
+        cut_m = (hm.z < hm.material_top - 1e-6).sum()
+        self.assertGreater(cut_i, 0)
+        self.assertAlmostEqual(cut_m / cut_i, 1.0, delta=0.03)
+
+
+class TestFeedRateUnits(unittest.TestCase):
+    """Config feed rates may carry units, so a metric shop can write mm/min. A bare
+    number stays IPM (backward compatible)."""
+
+    def test_parse_rate(self):
+        from team_config import parse_rate
+        cases = {75: 75.0, 75.5: 75.5, '75': 75.0, '75ipm': 75.0, '75 in/min': 75.0,
+                 '1500mm/min': 1500 / 25.4, '1500 mm / min': 1500 / 25.4,
+                 '25 mm/s': 25 * 60 / 25.4, '2 m/min': 2 / 0.0254, '1 ips': 60.0,
+                 '10 ft/min': 120.0}
+        for raw, ipm in cases.items():
+            self.assertAlmostEqual(parse_rate(raw), ipm, places=9, msg=repr(raw))
+        for bad in ('fast', '5 furlongs/min', '-5', 0, '0mm/min', None, True, ''):
+            self.assertIsNone(parse_rate(bad), repr(bad))
+
+    def test_teamconfig_normalizes_rate_strings(self):
+        cfg = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'materials': {'plywood': {'feed_rate': '1500mm/min'}}}}})
+        self.assertAlmostEqual(cfg.get_material_preset('plywood')['feed_rate'], 1500 / 25.4)
+
+    def test_validation(self):
+        from config_validation import ConfigValidationError, validate_and_sanitize_config
+        def yml(v):
+            return ('version: 2\ndefault_machine: m\nmachines:\n  m:\n    name: M\n'
+                    f'    materials:\n      plywood:\n        feed_rate: "{v}"\n')
+        data, _ = validate_and_sanitize_config(yml('1500mm/min'))
+        self.assertAlmostEqual(TeamConfig(data).get_material_preset('plywood')['feed_rate'],
+                               1500 / 25.4)
+        for bad in ('fast', '999999mm/min'):   # unparseable / beyond the IPM range check
+            with self.subTest(bad=bad), self.assertRaises(ConfigValidationError):
+                validate_and_sanitize_config(yml(bad))
+        data, warnings = validate_and_sanitize_config(yml('fast'), strict=False)
+        self.assertNotIn('feed_rate', data['machines']['m']['materials']['plywood'])
+        self.assertTrue(any('feed rate' in w for w in warnings))
+
+
+class TestGenericMetricMachine(unittest.TestCase):
+    """Nothing about metric output is EPL-specific: any controller, any machine."""
+
+    METRIC_SHOP = {'version': 2, 'default_machine': 'cnc', 'machines': {'cnc': {
+        'name': 'Metric router',
+        'machine': {'controller': 'Generic Metric DSP',          # no matching profile
+                    'dimensions': {'x_max': '1200mm', 'y_max': '600mm', 'z_max': '100mm'},
+                    'gcode': {'output_units': 'mm'}},
+        'materials': {'plywood': {'feed_rate': '1500mm/min', 'ramp_feed_rate': '1000mm/min',
+                                  'plunge_rate': '500mm/min', 'traverse_rate': '5000mm/min',
+                                  'approach_rate': '1000mm/min'}}}}}
+
+    def test_metric_shop_end_to_end(self):
+        """mm DXF + all-metric config -> mm program, at exactly the configured feeds."""
+        cfg = TeamConfig(self.METRIC_SHOP)
+        self.assertAlmostEqual(cfg.machine_x_max, 1200 / 25.4)
+        doc = ezdxf.new('R2010', units=4)                        # part drawn in mm
+        doc.modelspace().add_lwpolyline([(0, 0), (100, 0), (100, 50), (0, 50)], close=True)
+        fd, path = tempfile.mkstemp(suffix='.dxf'); os.close(fd); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(6 / 25.4, 6 / 25.4, config=cfg)   # 6 mm stock, 6 mm tool
+            pp.apply_material_preset('plywood')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            g = pp.generate_gcode(suggested_filename='p', timestamp=TS).gcode
+        finally:
+            os.remove(path)
+        self.assertIn('G21  ; Millimeters', g)
+        words = [w for line in g.splitlines() for w in _words(line)]
+        feeds = {v for letter, v in words if letter == 'F'}
+        self.assertIn(1500.0, feeds, sorted(feeds))      # cutting feed round-trips exactly
+        self.assertIn(1000.0, feeds, sorted(feeds))      # ramp feed too
+        xs = [v for letter, v in words if letter == 'X']
+        # 100 mm part, outside profile with a 6 mm tool: path spans 103 mm in X.
+        self.assertAlmostEqual(max(xs) - min(xs), 106.0, delta=0.2)
+
+    def test_profile_can_ship_metric_default(self):
+        from team_config import CONTROLLER_PROFILES
+        CONTROLLER_PROFILES['test metric controller'] = {'output_units': 'mm'}
+        try:
+            self.assertEqual('mm', _cfg('Test Metric Controller').gcode_dialect['output_units'])
+            self.assertIn('G21  ; Millimeters', flat(_cfg('Test Metric Controller')))
+            # A machine can still override the profile back to inch.
+            self.assertEqual('inch',
+                             _cfg('Test Metric Controller', 'inch').gcode_dialect['output_units'])
+        finally:
+            del CONTROLLER_PROFILES['test metric controller']
+
+    def test_controller_without_g21_fails_loudly(self):
+        from gcode_hygiene import GCodeWordError
+        cfg = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'machine': {'gcode': {
+                'output_units': 'mm',
+                'allowed_words': 'G0 G1 G2 G3 G4 G17 G20 G40 G49 G54 G90 G91.1 G94 M0 M3 M5 M30 S T'}}}}})
+        with self.assertRaises(GCodeWordError) as cm:
+            flat(cfg)
+        self.assertIn('G21', str(cm.exception))
+
+
+class TestUnreadableUnitsHeader(unittest.TestCase):
+
+    def test_unreadable_insunits_is_refused_not_assumed(self):
+        from dxf_geometry import DxfUnitsError, normalize_doc_units
+
+        class FakeDoc:   # ezdxf itself won't store a non-integer $INSUNITS
+            header = {'$INSUNITS': 'banana'}
+            def modelspace(self): return []
+
+        with self.assertRaises(DxfUnitsError):
+            normalize_doc_units(FakeDoc(), 'inch')
 
 
 if __name__ == '__main__':
