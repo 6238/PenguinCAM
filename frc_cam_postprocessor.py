@@ -2872,16 +2872,14 @@ class FRCPostProcessor:
             gcode.append(f"G0 Z{self.retract_height:.4f}  ; Retract")
             return gcode
 
-        if not canned:
-            # The expanded loop above ends at the R plane; feed back down the already
-            # drilled bore so the spiral clearing below starts at full depth.
-            gcode.append(f"G1 Z{final_depth:.4f} F{self.plunge_rate}  ; Return to full depth for spiral clearing")
+        # Both drilling paths end at the R plane (G83/G80 returns there, and the expanded
+        # loop retracts there too); feed back down the already-drilled bore so the spiral
+        # clearing below starts at full depth instead of cutting in air at the R plane.
+        gcode.append(f"G1 Z{final_depth:.4f} F{self.plunge_rate}  ; Return to full depth for spiral clearing")
 
-        # Now at bottom of hole, do spiral clearing pass to open to final diameter
-        # Start from center and spiral outward
+        # At hole center at full depth, spiral outward to open to the final diameter
         stepover = self.tool_diameter * self.stepover_percentage
 
-        # We're already at center at full depth, so start spiraling immediately
         gcode.append(f"(Spiral clear from center to r={final_toolpath_radius:.4f}\")")
 
         # Calculate spiral parameters for clearing from center to final radius

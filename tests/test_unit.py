@@ -251,9 +251,18 @@ machine:
         # (toolpath radius 0.0115 > tolerance), so a spiral clearing pass follows.
         cfg = self._cfg(machine={'controller': 'Omio EPL-4F'})
         g, cut_depth = self._peck_hole_gcode(cfg, hole_radius=0.09)
-        codes = self._code_only(g)
         self.assertIn('(Spiral clear from center', g)   # non-pure: spiral really runs
-        lines = [l for l in g.splitlines()]
+        self._assert_return_to_depth_before_spiral(g, cut_depth)
+
+    def test_default_canned_peck_also_returns_to_full_depth_before_spiral(self):
+        # Both drilling paths end at the R plane, so both must feed back down the
+        # drilled bore before spiraling - the canned G83/G80 path included.
+        g, cut_depth = self._peck_hole_gcode(hole_radius=0.09)
+        self.assertIn('G80  ; Cancel canned cycle', g)
+        self._assert_return_to_depth_before_spiral(g, cut_depth)
+
+    def _assert_return_to_depth_before_spiral(self, g, cut_depth):
+        lines = g.splitlines()
         spiral_i = next(i for i, l in enumerate(lines) if l.startswith('(Spiral clear'))
         first_spiral_move = next(i for i in range(spiral_i, len(lines))
                                  if lines[i].split(';')[0].strip().startswith('G1 X'))
@@ -261,10 +270,6 @@ machine:
                          if lines[i].split(';')[0].strip() and not lines[i].lstrip().startswith('('))
         # The last motion before the first spiral X/Y move feeds back down to full depth.
         self.assertEqual(f'G1 Z{cut_depth:.4f} F35.0', prev_code)
-        # Canned-cycle path is untouched: default still has G83/G80 and no such line.
-        g_default, cut_depth_d = self._peck_hole_gcode(hole_radius=0.09)
-        self.assertIn('G80  ; Cancel canned cycle', g_default)
-        self.assertNotIn('Return to full depth for spiral clearing', g_default)
 
     def test_epl4f_park_position_emits_no_g53(self):
         park = {'x': 1.0, 'y': 2.0, 'z': -0.5}

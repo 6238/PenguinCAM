@@ -127,6 +127,14 @@ why the canned cycle is not used at all). Operator consequences:
   to "in"**; EPL boxes purchased before March 2021 do not support inch and cannot run
   PenguinCAM output.
 
+Hardware/workflow notes (official pages: https://www.omiocnc.com/tech-epl-offline.html
+and the X8-2200EPL product page): the EPL-4F is a standalone offline controller (ARM9 +
+FPGA, 4.3" display, MPG handwheel port, 0-10V analog spindle output, multiple
+coordinate systems, FANUC-compatible G-code subset). It does not connect to a PC:
+download the `.nc` file from PenguinCAM, copy it to a USB drive, and load it on the
+controller (accepted file types include `.nc`, `.ncc`, `.tap`, `.txt`, so the `.nc`
+download works as-is). The 0-10V spindle port is why the speed is set at the controller.
+
 A program that *needs* an operator pause (e.g. `pause_before_perimeter`, or the tube-flip
 pause in tube operations) cannot be generated for a controller with `program_pause: null`:
 generation raises a clear error telling the operator to disable the pause option or
