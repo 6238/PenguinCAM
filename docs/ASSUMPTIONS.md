@@ -95,10 +95,27 @@ Dialect keys: `modal_setup` (list of lines emitted at program start), `spindle_o
 `dwell` (false omits every `G4` line), `coolant_mist`, `coolant_flood`, `coolant_off`,
 `program_pause`, `program_end`, `canned_drill_cycles` (false expands the G83 peck drill
 into a plain `G0`/`G1` loop and emits no `G80`), `g53_park` (false never emits `G53`, even
-when `park_position` is configured), and `allowed_words` (see below). Override values are
-type-checked: code-string keys accept a string or null, bool keys accept booleans or
-`true`/`false`/`yes`/`no` strings, `modal_setup` accepts a list of strings, a single
-string, or null; any other type is ignored in favor of the profile value.
+when `park_position` is configured), `allowed_words` (see below), and `output_units`
+(see below). Override values are type-checked: code-string keys accept a string or null,
+bool keys accept booleans or `true`/`false`/`yes`/`no` strings, `modal_setup` accepts a
+list of strings, a single string, or null, `output_units` accepts `inch`/`mm` (also
+`in`/`inches`/`imperial`/`G20` and `millimeters`/`metric`/`G21`); any other type or value
+is ignored in favor of the profile value.
+
+**`output_units` — metric programs.** `inch` (the default, every profile) emits the
+historical `G20` program. `mm` emits the *same* program converted to millimeters as it
+leaves `finalize_gcode()` (`gcode_hygiene.convert_program_to_mm`): `G20` becomes `G21`,
+every length word (`X Y Z I J K R Q`) and the feed (`F`, in/min to mm/min) is multiplied
+by 25.4 and written to 0.001 mm / 0.1 mm/min, and unitless words (`G M S T P N`, including
+`P` dwell seconds) are untouched. PenguinCAM's internals stay in inches, so every program
+shape (flat, multi-part job, tube, tube facing) converts identically, and the cycle-time
+estimate is computed before conversion. Comments are not rewritten: their dimensions stay
+in inches, which the program's `(Units: ...)` header states. The converter refuses (HTTP
+400, never a guess) a program with no `G20`, one that already contains `G21`, or one that
+moves an axis before its `G20`. The 3D preview reads `G21` and draws the program at the
+right scale, and the preview says "Metric program (G21, mm)". Tests:
+`tests/test_metric_output.py`, which checks inch vs. mm output line for line for every
+program shape on the default and EPL-4F dialects.
 
 **`allowed_words` — the safety net.** A per-controller allowlist of G/M/S/T words. The
 `default` profile has none (`null` = no check, so existing configs are unaffected); the
@@ -140,9 +157,11 @@ why the canned cycle is not used at all). Operator consequences:
   at speed — after an operator pause this means **pressing START twice** (once to
   resume, once for the spin-up gate). If `program_pause` is explicitly set to null, no
   gate is emitted either (and no error is raised for pause-free programs).
-* **Inch mode**: PenguinCAM output is inches (`G20`). Set controller parameter **#115
-  to "in"**; EPL boxes purchased before March 2021 do not support inch and cannot run
-  PenguinCAM output.
+* **Units**: PenguinCAM output is inches (`G20`) by default. Set controller parameter
+  **#115 to "in"** (per Omio's FAQ). EPL boxes purchased **before March 2021 do not
+  support inch**. For those, add `output_units: mm` under the machine's `gcode:` block to
+  get metric `G21` programs (see `output_units` above). Leave #115 on mm. The profile
+  default stays `inch`, so existing EPL-4F configs are unchanged.
 
 Hardware/workflow notes (official pages: https://www.omiocnc.com/tech-epl-offline.html
 and the X8-2200EPL product page): the EPL-4F is a standalone offline controller (ARM9 +

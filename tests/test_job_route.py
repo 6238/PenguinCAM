@@ -25,7 +25,7 @@ class TestNormalizeMaterial(unittest.TestCase):
 
 def _square_dxf_bytes(size):
     """Return the bytes of a DXF containing one closed square of the given size."""
-    doc = ezdxf.new('R2010')
+    doc = ezdxf.new('R2010', units=1)
     msp = doc.modelspace()
     pts = [(0, 0), (size, 0), (size, size), (0, size), (0, 0)]
     msp.add_lwpolyline(pts, close=True)
@@ -186,7 +186,7 @@ class TestPartOutlineRoute(unittest.TestCase):
             sess['app_verified'] = True
 
     def _square_with_hole_bytes(self, size, hole_r):
-        doc = ezdxf.new('R2010')
+        doc = ezdxf.new('R2010', units=1)
         msp = doc.modelspace()
         pts = [(0, 0), (size, 0), (size, size), (0, size), (0, 0)]
         msp.add_lwpolyline(pts, close=True)

@@ -27,6 +27,7 @@ import threading
 from datetime import datetime
 import ezdxf
 from shapely.ops import unary_union
+from dxf_geometry import DxfUnitsError, read_dxf
 import logging
 import metrics
 import feeds_speeds
@@ -707,8 +708,14 @@ def _compute_dxf_outline(path):
             if len(pocket) >= 3:
                 inner.append([[round(x - minx, 4), round(y - miny, 4)]
                               for (x, y) in pocket])
+    # Tell the wizard what unit the file was drawn in, so the parts list can show that a
+    # mm export was converted (or that a unitless file was assumed to be inches).
+    su = pp.source_units
     return {'width': round(width, 4), 'height': round(height, 4),
-            'outline': outline, 'holes': holes, 'inner': inner}
+            'outline': outline, 'holes': holes, 'inner': inner,
+            'source_units': su.name if su else 'unitless',
+            'units_converted': bool(su and su.converted),
+            'units_assumed': bool(su is None or su.assumed)}
 
 
 @app.route('/session/verify', methods=['POST'])
@@ -920,7 +927,7 @@ def _detect_tube_dims(dxf_path, rotation):
     is placed in the jig.
     """
     try:
-        doc = ezdxf.readfile(dxf_path)
+        doc, _units = read_dxf(dxf_path, 'inch')   # honor $INSUNITS (mm export -> inches)
         msp = doc.modelspace()
         all_x, all_y = [], []
         for entity in msp:
@@ -1205,6 +1212,9 @@ def process_file():
         # Controller-dialect errors (missing pause code, allowed_words violation):
         # the message IS the user-facing answer, no "invalid parameter" prefix.
         return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # A DXF whose declared unit can't be converted: the message says what to do.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:
@@ -1394,6 +1404,9 @@ def process_job():
         # Controller-dialect errors (missing pause code, allowed_words violation):
         # the message IS the user-facing answer, no "invalid parameter" prefix.
         return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # A DXF whose declared unit can't be converted: the message says what to do.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:
@@ -1433,6 +1446,8 @@ def part_outline():
         geo['success'] = True
         geo['name'] = Path(f.filename).stem
         return jsonify(geo)
+    except DxfUnitsError as e:
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         log(traceback.format_exc())
         return jsonify({'error': str(e)}), 500

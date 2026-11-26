@@ -70,6 +70,143 @@ class GCodeWordError(ControllerGcodeError):
     rewritten."""
 
 
+class GCodeUnitsError(ControllerGcodeError):
+    """Raised when a program cannot be safely converted to millimeter output (no G20 to
+    replace, already metric, or motion before the units are set). Converting anyway
+    could cut at the wrong scale, so this always fails loudly."""
+
+
+# =====================================================================================
+# METRIC OUTPUT (machine.gcode.output_units: mm)
+#
+# PenguinCAM computes everything in inches. Controllers that cannot run inch programs
+# (e.g. Omio EPL-4F boxes bought before March 2021) get the SAME program converted at
+# this exit: G20 -> G21 and every length/feed word scaled by 25.4. Converting here, not
+# in the generators, means one tested function covers every program shape (flat, job,
+# tube, tube facing) and the inch internals - 90+ inch constants - stay untouched.
+#
+# Word classes (only ones PenguinCAM emits; anything else passes through unchanged):
+#   lengths  X Y Z I J K R Q  -> x25.4  (positions, arc centers, retract plane, peck)
+#   feed     F                -> x25.4  (in/min -> mm/min, G94 feed-per-minute)
+#   unitless G M S T P N      -> as-is  (codes, rpm, tool no., dwell seconds, line no.)
+# Comments are left as written (their dimensions stay in inches); the Units header says so.
+# =====================================================================================
+MM_PER_INCH = 25.4
+_LENGTH_LETTERS = frozenset('XYZIJKRQ')
+_FEED_LETTERS = frozenset('F')
+# A letter-address word in the CODE part of a line (comments are split off first).
+# Deliberately group-free at the start so the source lint doesn't read the literal as a
+# G-code comment; _split_word() pulls the letter, spacing and number back apart.
+_ADDR_WORD_RE = re.compile(r'[A-Za-z]\s*[-+]?(?:\d+\.?\d*|\.\d+)')
+
+
+def _split_word(token: str) -> Tuple[str, str, str]:
+    rest = token[1:]
+    num = rest.lstrip()
+    return token[0], rest[:len(rest) - len(num)], num
+_UNITS_HEADER_RE = re.compile(r'^\(Units:\s*Inches.*\)$', re.IGNORECASE)
+METRIC_UNITS_HEADER = '(Units: Millimeters - G21, converted from inches, comment dimensions stay in inches)'
+
+
+def _split_code_and_comments(line: str) -> List[Tuple[bool, str]]:
+    """Split a scrubbed line into (is_code, text) segments: `(...)` groups and a `;`
+    tail are comments, everything else is code. Concatenating the texts rebuilds the
+    line exactly."""
+    segments, buf, i = [], '', 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '(':
+            if buf:
+                segments.append((True, buf)); buf = ''
+            end = line.find(')', i)
+            end = len(line) - 1 if end < 0 else end
+            segments.append((False, line[i:end + 1]))
+            i = end + 1
+        elif ch == ';':
+            if buf:
+                segments.append((True, buf)); buf = ''
+            segments.append((False, line[i:]))
+            break
+        else:
+            buf += ch
+            i += 1
+    if buf:
+        segments.append((True, buf))
+    return segments
+
+
+def _fmt(value: float, decimals: int) -> str:
+    text = f'{value:.{decimals}f}'
+    return text[1:] if text.startswith('-') and float(text) == 0 else text   # no "-0.000"
+
+
+def _convert_code_to_mm(code: str) -> str:
+    def repl(m):
+        letter, gap, num = _split_word(m.group(0))
+        up = letter.upper()
+        if up in _LENGTH_LETTERS:
+            return letter + gap + _fmt(float(num) * MM_PER_INCH, 3)   # 0.001 mm resolution
+        if up in _FEED_LETTERS:
+            return letter + gap + _fmt(float(num) * MM_PER_INCH, 1)
+        if up == 'G' and float(num) == 20:
+            return letter + gap + '21'
+        return m.group(0)
+    return _ADDR_WORD_RE.sub(repl, code)
+
+
+def _code_words(line: str) -> List[Tuple[str, float]]:
+    code = ''.join(t for is_code, t in _split_code_and_comments(line) if is_code)
+    words = []
+    for m in _ADDR_WORD_RE.finditer(code):
+        letter, _gap, num = _split_word(m.group(0))
+        words.append((letter.upper(), float(num)))
+    return words
+
+
+def convert_program_to_mm(lines: Sequence[str]) -> List[str]:
+    """Convert a finished inch (G20) program to millimeters, line for line.
+
+    Returns the same number of lines, so line N of the output is line N of the input
+    converted. Raises GCodeUnitsError instead of guessing when the program is not a
+    plain inch program: it has no G20, already contains G21, or moves an axis before
+    its first G20 (that motion's units would be undefined).
+    """
+    saw_g20 = False
+    for n, line in enumerate(lines, 1):
+        words = _code_words(line)
+        gs = [v for letter, v in words if letter == 'G']
+        if 21 in gs:
+            raise GCodeUnitsError(
+                f'Cannot convert to millimeters: line {n} is already metric (G21): "{line}".')
+        if 20 in gs:
+            saw_g20 = True
+        if not saw_g20 and any(letter in 'XYZ' for letter, _ in words):
+            raise GCodeUnitsError(
+                f'Cannot convert to millimeters: line {n} moves an axis before the '
+                f'program sets G20: "{line}".')
+    if not saw_g20:
+        raise GCodeUnitsError('Cannot convert to millimeters: the program never sets G20.')
+
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        if _UNITS_HEADER_RE.match(stripped):
+            out.append(line.replace(stripped, METRIC_UNITS_HEADER))
+            continue
+        segments = _split_code_and_comments(line)
+        is_unit_line = any(v == 20 for letter, v in _code_words(line) if letter == 'G')
+        rebuilt = []
+        for is_code, text in segments:
+            if is_code:
+                rebuilt.append(_convert_code_to_mm(text))
+            elif is_unit_line:
+                rebuilt.append(re.sub(r'\bInches\b', 'Millimeters', text))
+            else:
+                rebuilt.append(text)
+        out.append(''.join(rebuilt))
+    return out
+
+
 # A word token: a G/M/S/T letter followed by a run of digits/dots. (The preceding-letter
 # check and the number validation happen in code, so these literals stay lint-clean.)
 _WORD_RE = re.compile(r'[GMST][\d.]*')
@@ -278,7 +415,8 @@ def find_violations(lines: Iterable[str]) -> List[str]:
 
 def finalize_gcode(lines: Sequence[str], strict: bool = None,
                    allowed_words: Optional[Iterable[str]] = None,
-                   controller_name: Optional[str] = None) -> str:
+                   controller_name: Optional[str] = None,
+                   output_units: Optional[str] = None) -> str:
     """Join emitted G-code lines into the final program, scrubbed and machine-safe.
 
     This is the single exit through which every generated program passes. In strict
@@ -289,6 +427,10 @@ def finalize_gcode(lines: Sequence[str], strict: bool = None,
     checked against the list (in BOTH strict and non-strict mode - this is a safety
     net, not a repair) and a `GCodeWordError` is raised naming the offending words and
     lines. Words are never stripped or rewritten. None means no check.
+
+    `output_units='mm'` converts an inch program to millimeters (convert_program_to_mm)
+    after scrubbing and BEFORE the allowed_words check, so the check sees exactly what
+    the controller will run. None (the default) leaves the program untouched.
     """
     if strict is None:
         strict = STRICT
@@ -300,6 +442,10 @@ def finalize_gcode(lines: Sequence[str], strict: bool = None,
                 f'controller - fix the source that emits them:\n' + '\n'.join(problems)
             )
     scrubbed = [scrub_gcode_line(line) for line in lines]
+    if output_units == 'mm':
+        scrubbed = convert_program_to_mm(scrubbed)
+    elif output_units not in (None, 'inch'):
+        raise ValueError(f'Unsupported output_units: {output_units!r}')
     if allowed_words is not None:
         offenders = find_disallowed_words(scrubbed, allowed_words)
         if offenders:

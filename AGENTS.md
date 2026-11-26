@@ -66,9 +66,21 @@ The `default` profile must keep output BYTE-IDENTICAL to the historical behavior
 existing configs (Mach3/Mach4/Generic, v1 and v2) - verify by diffing generated output
 against a pristine checkout. Profiles that ship an `allowed_words` list (e.g. `omio
 epl-4f`) must pass their own list for every program shape (flat, job, tube); the check
-fails generation loudly and NEVER strips or rewrites words. See `docs/ASSUMPTIONS.md`
+fails generation loudly and NEVER strips or rewrites words. Metric output
+(`output_units: mm`) is converted at the exit inside `finalize_gcode()`, never in the
+generators: keep the internals in inches and emit `G20` (see
+`tests/test_metric_output.py`). See `docs/ASSUMPTIONS.md`
 section 4 ("Controller G-code Dialect") for the key reference, the EPL-4F profile, and
 operator caveats.
+
+## DXF Units
+
+Load every DXF through `dxf_geometry.read_dxf(path, target)` - never `ezdxf.readfile()`
+directly. It honors the file's `$INSUNITS` header and scales the geometry into the
+post-processor's unit (`'inch'` in the app), so a mm/cm/m export isn't read as inches.
+Any DXF the app or a test *writes* must declare its unit: `ezdxf.new(..., units=1)` for
+inch geometry, because `ezdxf.new()` defaults to meters and would be scaled 39.37x on
+reload. Covered by `tests/test_dxf_units.py`.
 
 ## Architecture
 

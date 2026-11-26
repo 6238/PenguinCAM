@@ -41,7 +41,15 @@
     zoom: 1,
     saveAction: 'download',   // 'download' | 'drive' (final-step action)
     lastResponse: null,
+    // True once anything that feeds the program (setup, parts, layout) changes after
+    // lastResponse was generated: the preview no longer matches the job, so its
+    // download is disabled until it is regenerated.
+    resultStale: false,
+    // Full-page grid only. Guided (default) locks every step but the current one and
+    // walks Next/Back; free-form unlocks all four and checks steps off by completion.
+    guided: true,
   };
+  var genSeq = 0;   // bumps per generate()/invalidation; a reply for an older seq is dropped
   var partSeq = 0;
   var debugEvents = [];
   var viewer = null;
@@ -114,7 +122,7 @@
     if (theme !== 'light' && theme !== 'dark') return;
     document.documentElement.setAttribute('data-theme', theme);
     if (viewer && viewer.setTheme) viewer.setTheme(theme);
-    if (state.step === 'layout') drawLayout();
+    if (layoutVisible()) drawLayout();
     dbg('theme', theme);
   }
 
@@ -347,32 +355,99 @@
     });
   }
 
+  // Full-page upload mode shows all four steps at once (2x2 grid); the Onshape panel
+  // shows one at a time. Free-form exists only in the grid.
+  function isGrid() { return $('#wizard').classList.contains('grid'); }
+  function freeForm() { return isGrid() && !state.guided; }
+  // Is the layout canvas on screen? (Always in the grid, else only on the Layout step.)
+  function layoutVisible() { return isGrid() || state.step === 'layout'; }
+
+  // Is a step actually complete? Drives the checkmarks in free-form mode, where step
+  // position means nothing. (Guided mode checks a step off once you leave it, which the
+  // Next gates make equivalent.)
+  function stepComplete(name) {
+    if (name === 'setup') {
+      return state.tool_diameter > 0 && (state.mode === '2.5d' || state.thickness > 0) &&
+        (state.mode !== 'tubing' || state.tubeHeight > 0);
+    }
+    if (name === 'parts') return state.parts.length > 0;
+    if (name === 'layout') return state.parts.length > 0 && validateLayout().msgs.length === 0;
+    if (name === 'preview') return !!(state.lastResponse && !state.resultStale);
+    return false;
+  }
+
+  // Lock/unlock the quadrants and show or hide the single-step sections.
+  function applyStepVisibility() {
+    var grid = isGrid(), free = freeForm();
+    $all('.step').forEach(function (s) {
+      var isCurrent = s.getAttribute('data-step') === state.step;
+      if (grid) {
+        s.hidden = false;
+        var locked = !free && !isCurrent;
+        s.classList.toggle('current', !free && isCurrent);
+        s.classList.toggle('locked', locked);
+        s.inert = locked;   // no clicks, no keyboard focus, hidden from screen readers
+        s.setAttribute('aria-disabled', locked ? 'true' : 'false');
+      } else {
+        s.hidden = !isCurrent;
+        s.classList.remove('current', 'locked');
+        s.inert = false;
+      }
+    });
+  }
+
+  function updateStepMarks() {
+    var order = steps(), free = freeForm(), cur = order.indexOf(state.step);
+    $all('#stepbar li').forEach(function (li) {
+      var s = li.getAttribute('data-step'), i = order.indexOf(s);
+      li.classList.toggle('active', !free && s === state.step);
+      li.classList.toggle('done', i >= 0 && (free ? stepComplete(s) : i < cur));
+    });
+  }
+
+  // Next/Back drive guided mode; free-form has no sequence, so it drops them and keeps
+  // the save action on screen (enabled only while the preview matches the job).
+  function updateNav() {
+    var free = freeForm(), isPreview = state.step === 'preview';
+    var idx = steps().indexOf(state.step);
+    var back = $('#btn-back'), next = $('#btn-next');
+    back.hidden = free; next.hidden = free || isPreview;
+    back.disabled = idx === 0;
+    $('#final-action').hidden = !(free || isPreview);
+    var gen = $('#btn-generate');
+    if (gen) {
+      gen.hidden = !free;
+      gen.textContent = state.lastResponse ? 'Regenerate preview' : 'Generate preview';
+    }
+    $('#btn-do').disabled = !(state.lastResponse && !state.resultStale);
+  }
+
+  // Anything that feeds the program changed: the existing preview (if any) no longer
+  // matches, so stop it being saved, drop any in-flight generation, and refresh marks.
+  function onJobChanged() {
+    if (state.lastResponse && !state.resultStale) {
+      state.resultStale = true;
+      var st = $('#gen-status');
+      if (st) st.textContent = freeForm()
+        ? 'The job changed since this preview. Regenerate it before saving.'
+        : 'The job changed since this preview.';
+    }
+    genSeq++;
+    updateStepMarks();
+    updateNav();
+  }
+
   function gotoStep(name) {
     state.step = name;
     renderStepbar();
-    // Full-page grid mode shows all four steps at once (2x2) and just HIGHLIGHTS
-    // the current one; the narrow single-step mode (Onshape panel) hides the rest.
-    // Either way the per-step side effects below still fire on transition, so a
-    // quadrant stays "incomplete until you get there" (e.g. Preview generates only
-    // when you actually reach it).
-    var gridMode = $('#wizard').classList.contains('grid');
-    $all('.step').forEach(function (s) {
-      var isCurrent = s.getAttribute('data-step') === name;
-      if (gridMode) { s.hidden = false; s.classList.toggle('current', isCurrent); }
-      else { s.hidden = !isCurrent; s.classList.remove('current'); }
-    });
-    var order = steps();
-    $all('#stepbar li').forEach(function (li) {
-      var s = li.getAttribute('data-step');
-      li.classList.toggle('active', s === name);
-      li.classList.toggle('done', order.indexOf(s) >= 0 && order.indexOf(s) < order.indexOf(name));
-    });
-    var idx = order.indexOf(name);
-    $('#btn-back').disabled = idx === 0;
-    var nextBtn = $('#btn-next');
+    // Grid (guided): all four quadrants stay visible, but only the current one is
+    // usable. Grid (free-form): all usable. Onshape panel: one step shown at a time.
+    // Per-step side effects below still fire on transition in guided mode, so a
+    // quadrant stays "incomplete until you get there" (Preview generates on arrival).
+    applyStepVisibility();
+    updateStepMarks();
     var isPreview = name === 'preview';
-    nextBtn.hidden = isPreview;
-    $('#final-action').hidden = !isPreview;
+    updateNav();
     if (name === 'layout') {
       updateLayoutInfo();
       // Tubing shares one orientation across both faces; select them together so the
@@ -386,12 +461,11 @@
       refitView();
       drawLayout();
     }
-    if (isPreview) {
+    if (isPreview && !freeForm()) {
       state.saveAction = preferredAction();
-      $('#btn-do').disabled = true;   // enabled once generation finishes
       setupFinalAction();
       resetPreview();
-      generate();                     // auto-generate on entry
+      generate();                     // auto-generate on entry (guided / Onshape panel)
     }
     // Keep Onshape in continuous face-selection mode only while on the Parts step.
     if (state.source === 'onshape' && window.PenguinCAM.startFaceSelection) {
@@ -424,6 +498,12 @@
   // Jump to a step via the stepbar. Backward is always allowed; forward must clear the
   // same gates as pressing Next through each intervening step.
   function navigateTo(name) {
+    if (freeForm()) {
+      // No sequence to enforce: a pill just brings that quadrant into view.
+      var sec = document.querySelector('.step[data-step="' + name + '"]');
+      if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
     var order = steps();
     var target = order.indexOf(name), cur = order.indexOf(state.step);
     if (target < 0 || target === cur) return;
@@ -445,22 +525,23 @@
       r.addEventListener('change', function () {
         state.mode = this.value;
         applyModeUI();
+        setupChanged();
         dbg('mode', state.mode);
       });
     });
 
     bindLengthField($('#f-tool'),
       function () { return state.tool_diameter_text; },
-      function (inches, text) { state.tool_diameter = inches; state.tool_diameter_text = text; });
+      function (inches, text) { state.tool_diameter = inches; state.tool_diameter_text = text; setupChanged(); });
     bindLengthField($('#f-thickness'),
       function () { return state.thickness_text; },
-      function (inches, text) { state.thickness = inches; state.thickness_text = text; });
-    $('#f-material').addEventListener('change', function () { if (state.mode !== 'tubing') state.material = this.value; });
+      function (inches, text) { state.thickness = inches; state.thickness_text = text; setupChanged(); });
+    $('#f-material').addEventListener('change', function () { if (state.mode !== 'tubing') state.material = this.value; setupChanged(); });
     bindLengthField($('#f-tube-height'),
       function () { return state.tubeHeight_text; },
-      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; });
-    $('#f-square-end').addEventListener('change', function () { state.squareEnd = this.checked; });
-    $('#f-cut-to-length').addEventListener('change', function () { state.cutToLength = this.checked; });
+      function (inches, text) { state.tubeHeight = inches; state.tubeHeight_text = text; setupChanged(); });
+    $('#f-square-end').addEventListener('change', function () { state.squareEnd = this.checked; setupChanged(); });
+    $('#f-cut-to-length').addEventListener('change', function () { state.cutToLength = this.checked; setupChanged(); });
     applyModeUI();
   }
 
@@ -483,9 +564,10 @@
         state.tool_diameter_text = info.tool_text;
         state.tool_diameter = info.tool || parseLength(info.tool_text) || state.tool_diameter;
       }
-      if (state.step === 'layout') { updateLayoutInfo(); refitView(); drawLayout(); }
+      if (layoutVisible()) { updateLayoutInfo(); refitView(); drawLayout(); }
       updateSummary();
     }
+    onJobChanged();
     // Persist to the session (fire-and-forget) so a page/iframe reload keeps this machine.
     fetch('/set-machine', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -565,9 +647,19 @@
       li.className = 'part-item';
       li.innerHTML = thumbnailSVG(p) +
         '<div class="meta"><div class="name"></div><div class="dims">' +
-        p.width.toFixed(2) + '" x ' + p.height.toFixed(2) + '"</div></div>' +
+        p.width.toFixed(2) + '" x ' + p.height.toFixed(2) + '"</div><div class="units" hidden></div></div>' +
         '<button class="remove" title="Remove" aria-label="Remove">&times;</button>';
       li.querySelector('.name').textContent = p.name;
+      // Say how the file's drawing units were handled, so a wrong-size part is
+      // explainable at a glance (dims above are always inches).
+      var u = li.querySelector('.units');
+      if (p.unitsAssumed) {
+        u.hidden = false; u.classList.add('assumed');
+        u.textContent = 'No units in file, assumed inches. Check the size.';
+      } else if (p.unitsConverted && p.sourceUnits) {
+        u.hidden = false;
+        u.textContent = 'Drawn in ' + p.sourceUnits + ', converted to inches';
+      }
       li.querySelector('.remove').addEventListener('click', function () { removePart(p.id); });
       ul.appendChild(li);
     });
@@ -601,6 +693,9 @@
       outline: data.outline, holes: data.holes || [], inner: data.inner || [],
       file: file,
       cx: 0, cy: 0, rotation: 0, flipped: false,
+      sourceUnits: data.source_units || null,
+      unitsConverted: !!data.units_converted,
+      unitsAssumed: !!data.units_assumed,
     };
     // Initial placement: bottom edge on Y=0, stacked to the right of existing parts.
     var s = placedShape(p);
@@ -610,6 +705,7 @@
     p.cy = s.h / 2;
     state.parts.push(p);
     renderParts();
+    partsChanged();
     dbg('part-added', { name: p.name, w: p.width, h: p.height });
   }
 
@@ -617,7 +713,30 @@
     state.parts = state.parts.filter(function (p) { return p.id !== id; });
     state.selectedIds = state.selectedIds.filter(function (sid) { return sid !== id; });
     renderParts();
-    if (state.step === 'layout') drawLayout();
+    partsChanged();
+  }
+
+  // The set of parts changed: re-center the layout view on the new combined bounding
+  // box. Without this the canvas kept the fit from the previous parts. That meant you
+  // had to press zoom once to see a new upload, and after removing an oversized part
+  // (e.g. a mm file read as inches) a correct part stayed tiny at the old scale.
+  function partsChanged() {
+    if (state.mode === 'tubing') {
+      // Same tidy stacking + shared selection the Layout step applies on entry.
+      restackTubeParts();
+      state.selectedIds = state.parts.map(function (q) { return q.id; });
+      resetHandleDir();
+    }
+    refitView();
+    if (layoutVisible()) drawLayout();
+    onJobChanged();
+  }
+
+  // A Setup value changed (tool, thickness, material, mode, machine, tube options).
+  // The tool sets the kerf gap, so the layout's validity can change too.
+  function setupChanged() {
+    if (layoutVisible()) { updateLayoutInfo(); drawLayout(); }
+    onJobChanged();
   }
 
   function uploadDxf(file) {
@@ -693,6 +812,14 @@
       ['dragover', 'dragenter'].forEach(function (ev) { dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); }); });
       ['dragleave', 'drop'].forEach(function (ev) { dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('drag'); }); });
       dz.addEventListener('drop', function (e) { if (e.dataTransfer.files[0]) uploadDxf(e.dataTransfer.files[0]); });
+      // A file dropped anywhere else (including a locked, inert Parts quadrant in guided
+      // mode) must not fall through to the browser, which would open the DXF in this
+      // tab and throw away the whole job.
+      ['dragover', 'drop'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+          if (!e.target.closest || !e.target.closest('#dropzone')) e.preventDefault();
+        });
+      });
     }
     updatePartsModeNote();
   }
@@ -728,6 +855,25 @@
     canvasState.ccx = canvas.width / 2;
     canvasState.ccy = canvas.height / 2;
     canvasState.scale = Math.min(canvas.width / w, canvas.height / h) * 0.8 * state.zoom;
+  }
+  // Grid mode: match the canvas bitmap to its on-screen box (CSS lets it fill the
+  // quadrant), then re-fit, so the parts are centered in what you can actually see and
+  // text is drawn at 1:1. The Onshape panel keeps the fixed 600x400 bitmap.
+  function syncLayoutCanvasSize() {
+    var canvas = $('#layout-canvas');
+    if (!canvas || !isGrid()) return;
+    var w = Math.round(canvas.clientWidth), h = Math.round(canvas.clientHeight);
+    if (w < 10 || h < 10 || (w === canvas.width && h === canvas.height)) return;
+    canvas.width = w; canvas.height = h;   // resizing clears the bitmap: refit + redraw
+    refitView();
+    drawLayout();
+  }
+  function watchLayoutCanvasSize() {
+    var canvas = $('#layout-canvas');
+    if (!canvas) return;
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(syncLayoutCanvasSize).observe(canvas);
+    else window.addEventListener('resize', syncLayoutCanvasSize);
+    syncLayoutCanvasSize();
   }
   function worldToCanvas(x, y) {
     return [canvasState.ccx + (x - canvasState.wcx) * canvasState.scale,
@@ -944,6 +1090,7 @@
       var act = canvasState.action;
       if (!act) return;
       var c = evtCanvas(e), w = canvasToWorld(c[0], c[1]);
+      act.moved = true;   // a real move/rotate (vs. a plain select click) changes the job
       if (act.type === 'drag') {
         var dx = w[0] - act.startWorld[0], dy = w[1] - act.startWorld[1];
         act.snap.forEach(function (s) { s.p.cx = s.cx + dx; s.p.cy = s.cy + dy; });
@@ -983,6 +1130,7 @@
         refitView();
         drawLayout();
       }
+      if (canvasState.action && canvasState.action.moved) onJobChanged();
       canvasState.action = null;
     }
     canvas.addEventListener('mousedown', down);
@@ -996,6 +1144,7 @@
       if (state.mode === '2.5d' || state.mode === 'tubing') return;  // flip not allowed in 2.5D/tubing
       selectedParts().forEach(function (p) { p.flipped = !p.flipped; });
       drawLayout();
+      onJobChanged();
     });
     $('#btn-zoom-in').addEventListener('click', function () { state.zoom = Math.min(5, state.zoom * 1.25); refitView(); drawLayout(); });
     $('#btn-zoom-out').addEventListener('click', function () { state.zoom = Math.max(0.2, state.zoom / 1.25); refitView(); drawLayout(); });
@@ -1256,29 +1405,58 @@
   }
 
   function generate() {
+    // A new generation supersedes any in flight (and any job change since): replies
+    // carrying an older seq are dropped, so a slow stale response can never become the
+    // program that gets downloaded.
+    var seq = ++genSeq;
     $('#preview-errors').textContent = '';
     $('#gen-status').textContent = 'Generating…';
+    $('#btn-do').disabled = true;     // enabled once THIS generation finishes
 
-    if (state.mode === 'tubing') { generateTube(); }
-    else if (state.mode === '2.5d') { generateSingle(); }
-    else { generateJob(); }
+    if (state.mode === 'tubing') { generateTube(seq); }
+    else if (state.mode === '2.5d') { generateSingle(seq); }
+    else { generateJob(seq); }
+  }
+
+  function isCurrentGen(seq) { return seq === genSeq; }
+
+  // A fresh result: it now matches the job exactly.
+  function acceptResult(j) {
+    state.lastResponse = j;
+    state.resultStale = false;
+    showResult(j);
+    updateStepMarks();
+    updateNav();
+  }
+
+  // Free-form "Generate preview": run the same checks the Next gates would, but report
+  // them in the Preview quadrant instead of a dialog.
+  function generateFromFreeForm() {
+    var errs = $('#preview-errors');
+    if (!state.parts.length) { errs.textContent = 'Add at least one part first.'; return; }
+    var v = validateLayout();
+    if (v.msgs.length) { errs.textContent = 'Fix the layout first:\n' + v.msgs.join('\n'); return; }
+    state.saveAction = preferredAction();
+    setupFinalAction();
+    resetPreview();
+    generate();
   }
 
   // Shared POST /process handler for the single-file paths (2.5D and tubing).
-  function submitToProcess(fd, label) {
+  function submitToProcess(fd, label, seq) {
     dbg(label + ':req');
     return fetch('/process', { method: 'POST', body: fd })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
+        if (!isCurrentGen(seq)) { dbg(label + ':stale-dropped'); return; }
         if (!res.ok || res.j.error) { $('#preview-errors').textContent = res.j.details || res.j.error || 'Generation failed'; $('#gen-status').textContent = ''; return; }
         dbg(label + ':ok', { time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
+        acceptResult(res.j);
       })
-      .catch(function (e) { $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+      .catch(function (e) { if (!isCurrentGen(seq)) return; $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
   }
 
-  function generateTube() {
+  function generateTube(seq) {
     var p = state.parts[0];
     if (!p) { $('#preview-errors').textContent = 'Add a tube face first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
     var fd = new FormData();
@@ -1298,7 +1476,7 @@
     fd.append('cut_to_length', state.cutToLength ? '1' : '0');
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'tube');
+    return submitToProcess(fd, 'tube', seq);
   }
 
   // Filename base for a multi-part job: the distinct part names joined with "_", capped
@@ -1319,7 +1497,7 @@
     return kept.join('_') + (remaining > 0 ? '+' + remaining : '');
   }
 
-  function generateJob() {
+  function generateJob(seq) {
     var fd = new FormData();
     // The parts' combined bounding box is the stock; its lower-left is the G54 origin,
     // so placements are normalized relative to it.
@@ -1345,15 +1523,15 @@
     return fetch('/process-job', { method: 'POST', body: fd })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
+        if (!isCurrentGen(seq)) { dbg('process-job:stale-dropped'); return; }
         if (!res.ok || !res.j.success) { showGenErrors(res.j); return; }
         dbg('process-job:ok', { parts: (res.j.parts || []).length, time: res.j.cycle_time });
-        state.lastResponse = res.j;
-        showResult(res.j);
+        acceptResult(res.j);
       })
-      .catch(function (e) { dbg('process-job:fail', String(e)); $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
+      .catch(function (e) { if (!isCurrentGen(seq)) return; dbg('process-job:fail', String(e)); $('#preview-errors').textContent = 'Request failed: ' + e; $('#gen-status').textContent = ''; });
   }
 
-  function generateSingle() {
+  function generateSingle(seq) {
     var p = state.parts[0];
     if (!p) { $('#preview-errors').textContent = 'Add a part first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
     var fd = new FormData();
@@ -1368,7 +1546,7 @@
     fd.append('tab_spacing', state.tab_spacing);
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);
-    return submitToProcess(fd, 'process');
+    return submitToProcess(fd, 'process', seq);
   }
 
   function showGenErrors(j) {
@@ -1398,7 +1576,10 @@
     var n;
     if (state.mode === 'tubing') { n = state.parts.length + ' face' + (state.parts.length === 1 ? '' : 's'); }
     else { n = resp.parts ? (resp.parts.length + ' part(s)') : '1 part'; }
-    $('#preview-stats').textContent = [n, t].filter(Boolean).join(' · ');
+    // Machines set to output_units: mm get a G21 program. Say so, so nobody loads it on
+    // a controller expecting inches (or vice versa).
+    var metric = /^\s*G0*21(?![0-9.])/m.test(resp.gcode || '');
+    $('#preview-stats').textContent = [n, t, metric ? 'Metric program (G21, mm)' : ''].filter(Boolean).join(' · ');
     $('#btn-do').disabled = false;   // gcode ready — enable the save/download action
     show3DPreview(resp);
     updateSummary();  // refresh the stock chip with the server-authoritative size
@@ -1476,6 +1657,7 @@
   function performAction(a) {
     var resp = state.lastResponse;
     if (!resp || !resp.filename) return;  // not generated yet
+    if (state.resultStale) return;        // preview no longer matches the job
     if (a === 'drive') driveSave(resp.filename);
     else doDownload(resp.filename);
   }
@@ -1522,14 +1704,16 @@
     })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
-        btn.disabled = false;
+        updateNav();   // re-enables only if the preview still matches the job
         if (res.ok && res.j.success) { status.textContent = res.j.message || 'Saved to Google Drive.'; }
         else { errs.textContent = (res.j && res.j.message) || 'Drive upload failed.'; status.textContent = ''; }
       })
-      .catch(function (e) { btn.disabled = false; errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
+      .catch(function (e) { updateNav(); errs.textContent = 'Drive upload failed: ' + e; status.textContent = ''; });
   }
 
   function bindFinalAction() {
+    var gen = $('#btn-generate');
+    if (gen) gen.addEventListener('click', generateFromFreeForm);
     $('#btn-do').addEventListener('click', function () { if (!this.disabled) performAction(state.saveAction); });
     $('#btn-do-caret').addEventListener('click', function (e) {
       e.stopPropagation();
@@ -1610,6 +1794,43 @@
     });
   }
 
+  /* ------------------------------------------------------ guided toggle */
+  // Guided is the default (PenguinCAM is a guided tool); the choice is remembered per
+  // browser. Only the full-page grid offers free-form: the narrow Onshape panel shows
+  // one step at a time, so it is always guided.
+  var GUIDED_PREF_KEY = 'penguincam_guided';
+  function readGuidedPref() { try { return localStorage.getItem(GUIDED_PREF_KEY) !== '0'; } catch (e) { return true; } }
+  function writeGuidedPref(on) { try { localStorage.setItem(GUIDED_PREF_KEY, on ? '1' : '0'); } catch (e) {} }
+
+  function setGuided(on) {
+    state.guided = on;
+    writeGuidedPref(on);
+    var cb = $('#f-guided'); if (cb) cb.checked = on;
+    if (on) {
+      // Re-enter the sequence at the first step that still needs work, so the gates
+      // the user skipped in free-form still apply.
+      var target = !state.parts.length ? 'setup'
+        : (stepComplete('layout') ? 'preview' : 'layout');
+      gotoStep(target);
+    } else {
+      setupFinalAction();
+      applyStepVisibility();
+      updateStepMarks();
+      updateNav();
+      if (layoutVisible()) { refitView(); drawLayout(); }
+    }
+    dbg('guided', on);
+  }
+
+  function bindGuidedToggle() {
+    var wrap = $('#guided-toggle'), cb = $('#f-guided');
+    if (!wrap || !cb) return;
+    wrap.hidden = false;
+    state.guided = readGuidedPref();
+    cb.checked = state.guided;
+    cb.addEventListener('change', function () { setGuided(this.checked); });
+  }
+
   function init() {
     if (DEBUG) { $('#debug-overlay').hidden = false; }
     window.PenguinCAM.debug = dbg; // let the Onshape adapter log into the debug overlay
@@ -1632,6 +1853,7 @@
     // Onshape panel iframe keeps the one-step-at-a-time wizard.
     if (state.source === 'upload') {
       $('#wizard').classList.add('grid');
+      bindGuidedToggle();
       // 2.5D derives thickness/layers from Onshape's geometry APIs (build_multilayer_dxf)
       // and can't be produced from a plain DXF upload — offer only 2D and Tubing here.
       var opt25 = $('#opt-mode-25d'); if (opt25) opt25.hidden = true;
@@ -1640,6 +1862,8 @@
       establishUploadSession();
     }
     gotoStep('setup');
+    if (freeForm()) { state.saveAction = preferredAction(); setupFinalAction(); }
+    if (isGrid()) { updateLayoutInfo(); watchLayoutCanvasSize(); }   // Layout quadrant is always on screen
     dbg('init', { source: state.source, authed: CFG.authenticated, theme: CFG.theme });
     if (state.source === 'onshape' && !CFG.authenticated) {
       $('#connect-overlay').hidden = false;

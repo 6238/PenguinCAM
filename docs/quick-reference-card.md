@@ -42,6 +42,23 @@ After import, you'll see a **2D top-down view** of your part:
 
 ---
 
+### Guided vs. free-form (manual-upload page)
+
+The full-page uploader shows all four steps (Setup, Parts, Layout, Preview) at once.
+
+* **Guided mode (default, checkbox top-right):** only the current step is usable; the
+  others are dimmed. Use **Next/Back** or the step pills. Next won't let you past a step
+  that isn't done (no parts, layout overlapping or too big).
+* **Free-form (uncheck Guided mode):** for people who already know the workflow. Every
+  step is editable in any order, Next/Back go away, and a step's checkmark means it's
+  actually complete. Click **Generate preview** when ready. If you change anything
+  after generating, Download is disabled until you regenerate, so you can't save an
+  out-of-date program.
+
+Your choice is remembered in this browser. The Onshape panel is always guided.
+
+---
+
 ### 4. Generate & Download
 
 1. Click **"Generate G-code"** 
@@ -267,6 +284,10 @@ In PenguinCAM web interface:
 - Did you specify correct tool diameter in PenguinCAM?
 - Is your actual endmill the size you think it is?
 - Did you measure material thickness accurately?
+- Look under the part in the Parts list. PenguinCAM reads the DXF's units and converts
+  mm, cm, m, etc. to inches automatically ("Drawn in mm, converted to inches"). An amber
+  **"No units in file, assumed inches"** means the DXF didn't say. If that part was drawn
+  in mm, re-export it with units set.
 
 ### "Holes didn't cut through"
 

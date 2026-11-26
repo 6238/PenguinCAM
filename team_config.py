@@ -289,6 +289,10 @@ CONTROLLER_PROFILES = {
         'canned_drill_cycles': True,  # False -> expand G83 peck drill into G0/G1, no G80
         'g53_park': True,             # False -> never emit G53 park, even with park_position
         'allowed_words': None,        # None -> no word check; a list means enforce (fail loud)
+        # 'inch' -> G20 program (historical output). 'mm' -> the same program converted
+        # to G21 at the exit (gcode_hygiene.convert_program_to_mm), for controllers that
+        # cannot run inch, e.g. Omio EPL-4F boxes bought before March 2021.
+        'output_units': 'inch',
     },
     # Omio EPL-4F (EPL-Offline-4F box, used on several Omio machines - this profile is
     # controller-specific, not machine-specific). Official FAQ/tables:
@@ -342,6 +346,20 @@ DIALECT_CODE_STRING_KEYS = (
 
 # Dialect keys that hold a boolean flag.
 DIALECT_BOOL_KEYS = ('dwell', 'canned_drill_cycles', 'g53_park')
+
+# output_units spellings -> canonical value. Anything else keeps the profile value
+# (same forgiving rule as the other keys: a typo never changes the output units).
+OUTPUT_UNITS_ALIASES = {
+    'inch': 'inch', 'in': 'inch', 'inches': 'inch', 'imperial': 'inch', 'g20': 'inch',
+    'mm': 'mm', 'millimeter': 'mm', 'millimeters': 'mm', 'metric': 'mm', 'g21': 'mm',
+}
+
+
+def _parse_output_units(value):
+    """Canonical 'inch'/'mm' for a recognized spelling, else None (keep profile value)."""
+    if not isinstance(value, str):
+        return None
+    return OUTPUT_UNITS_ALIASES.get(value.strip().lower())
 
 
 def _clean_dialect_string(value):
@@ -704,7 +722,8 @@ class TeamConfig:
         `in`, so _get's null-fallback semantics do not resurrect the default), except
         `spindle_on`, which may never be omitted (null/empty keeps the profile value).
         Override values are type-checked: code-string keys accept str or None, bool
-        keys accept bools or "true"/"false"/"yes"/"no" strings, and modal_setup accepts
+        keys accept bools or "true"/"false"/"yes"/"no" strings, output_units accepts
+        "inch"/"mm" (or in/inches/imperial/G20, millimeters/metric/G21), and modal_setup accepts
         a list of strings, a single string, or null; any other type is ignored in favor
         of the profile value.
         """
@@ -727,6 +746,10 @@ class TeamConfig:
                     dialect[key] = _clean_dialect_modal_setup(value, dialect[key])
                 elif key == 'allowed_words':
                     dialect[key] = _clean_dialect_allowed_words(value, dialect[key])
+                elif key == 'output_units':
+                    parsed = _parse_output_units(value)
+                    if parsed is not None:
+                        dialect[key] = parsed
                 elif key in DIALECT_BOOL_KEYS:
                     parsed = _parse_dialect_bool(value)
                     if parsed is not None:
@@ -1138,7 +1161,8 @@ machine:
   # OPTIONAL controller G-code dialect overrides. The dialect is picked automatically
   # from `controller` above (e.g. "Omio EPL-4F", per https://www.omiocnc.com/tech-epl-offline.html:
   # M0 pauses are supported, but no S word - set spindle speed at the controller and set
-  # controller parameter #115 to "in" for inch output); this block tweaks individual words
+  # controller parameter #115 to "in" for inch output; boxes bought before March 2021
+  # can't run inch, so give those output_units: "mm"); this block tweaks individual words
   # on top of it. All keys optional; a null value omits that line entirely. See
   # docs/ASSUMPTIONS.md, "Controller G-code dialect".
   # gcode:
@@ -1154,6 +1178,8 @@ machine:
   #   g53_park: true               # false -> never emit G53, even with park_position
   #   allowed_words: null          # list (or space/comma-separated string) of allowed G/M/S/T
   #                                # words; offending words FAIL generation; null = no check
+  #   output_units: "inch"         # "mm" -> metric G21 programs, for controllers that can't
+  #                                # run inch (Omio EPL-4F boxes bought before March 2021)
 
 # =============================================================================
 # GENERAL MACHINING PREFERENCES

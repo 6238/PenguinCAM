@@ -123,19 +123,26 @@
       if (y < b.minY) b.minY = y; if (y > b.maxY) b.maxY = y;
       if (z < b.minZ) b.minZ = z; if (z > b.maxZ) b.maxZ = z;
     }
+    // The scene is in inches (the stock box comes from inch dimensions). A program set to
+    // millimeters (G21, machine.gcode.output_units: mm) is scaled back to inches here so
+    // the toolpath lines up with the stock instead of drawing 25.4x too large.
+    var unitScale = 1;
     for (var li = 0; li < lines.length; li++) {
       var t = lines[li].trim();
       if (!t || t.charAt(0) === '(' || t.charAt(0) === ';') continue;
+      var code = t.replace(/\([^)]*\)/g, '').split(';')[0];   // ignore comment text
+      if (/(^|[^0-9.])G0*21(?![0-9.])/.test(code)) unitScale = 1 / 25.4;
+      else if (/(^|[^0-9.])G0*20(?![0-9.])/.test(code)) unitScale = 1;
       var gm = t.match(/^(G[0-3])\b/);
       if (!gm) continue;
       var type = gm[1];
       var xm = t.match(/X(-?[\d.]+)/), ym = t.match(/Y(-?[\d.]+)/), zm = t.match(/Z(-?[\d.]+)/);
-      var nx = xm ? parseFloat(xm[1]) : cx, ny = ym ? parseFloat(ym[1]) : cy, nz = zm ? parseFloat(zm[1]) : cz;
+      var nx = xm ? parseFloat(xm[1]) * unitScale : cx, ny = ym ? parseFloat(ym[1]) * unitScale : cy, nz = zm ? parseFloat(zm[1]) * unitScale : cz;
 
       if (type === 'G2' || type === 'G3') {
         var im = t.match(/I(-?[\d.]+)/), jm = t.match(/J(-?[\d.]+)/);
         if (im && jm) {
-          var ai = parseFloat(im[1]), aj = parseFloat(jm[1]);
+          var ai = parseFloat(im[1]) * unitScale, aj = parseFloat(jm[1]) * unitScale;
           var ccx = cx + ai, ccy = cy + aj;
           var sa = Math.atan2(cy - ccy, cx - ccx), ea = Math.atan2(ny - ccy, nx - ccx);
           var r = Math.sqrt(ai * ai + aj * aj);

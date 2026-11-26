@@ -25,7 +25,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 # Local modules
-from dxf_geometry import entities_to_closed_paths, polygon_from_path, sample_spline
+from dxf_geometry import entities_to_closed_paths, polygon_from_path, read_dxf, sample_spline
 from gcode_hygiene import finalize_gcode, ControllerGcodeError
 from team_config import TeamConfig
 
@@ -174,6 +174,9 @@ class FRCPostProcessor:
         self.tool_diameter = tool_diameter
         self.tool_radius = tool_diameter / 2
         self.units = units
+        # How load_dxf converted the file's drawing units (dxf_geometry.DxfUnits); None
+        # until a DXF is loaded.
+        self.source_units = None
 
         # Corner slowdown for contour-parallel pocket clearing. At a sharp interior corner the
         # cutter wraps around two edges at once, so its engagement (and cutting force) spikes
@@ -493,7 +496,14 @@ class FRCPostProcessor:
     def load_dxf(self, filename: str):
         """Load DXF file and extract geometry, organized by layer if multi-layer DXF"""
         print(f"Loading {filename}...")
-        doc = ezdxf.readfile(filename)
+        # read_dxf honors the file's $INSUNITS header: a mm (or cm, m, ...) export is
+        # scaled into this post-processor's units here, before any coordinate is read.
+        doc, self.source_units = read_dxf(filename, self.units)
+        if self.source_units.converted:
+            print(f"Converted DXF from {self.source_units.name} to {self.units} "
+                  f"(x{self.source_units.factor:.6g})")
+        elif self.source_units.assumed:
+            print(f"DXF declares no units; assuming {self.units}")
         msp = doc.modelspace()
 
         # Check for multi-layer structure
@@ -1604,7 +1614,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode,
                                  allowed_words=self.gcode_dialect.get('allowed_words'),
-                                 controller_name=self.machine_controller),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -1680,6 +1691,15 @@ class FRCPostProcessor:
     # (G53) motion appears ONLY when a park_position is configured, and coolant M-codes
     # ONLY when a coolant type is configured - so the default output runs on GRBL, Easel,
     # WinCNC, Mach, etc.
+
+    def _output_units(self):
+        """'mm' when the machine's dialect asks for metric output (output_units: mm) and
+        this program is built in inches - finalize_gcode then converts it to G21 at the
+        exit. None otherwise (the program is emitted exactly as generated). A post-
+        processor already running in mm (CLI --units mm) emits G21 natively."""
+        if self.units == 'inch' and self.gcode_dialect.get('output_units') == 'mm':
+            return 'mm'
+        return None
 
     def _modal_setup_gcode(self):
         """The modal state every program opens with, one code per line.
@@ -2747,7 +2767,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode,
                                  allowed_words=self.gcode_dialect.get('allowed_words'),
-                                 controller_name=self.machine_controller),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -5001,7 +5022,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode,
                                  allowed_words=self.gcode_dialect.get('allowed_words'),
-                                 controller_name=self.machine_controller),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=[],
             stats={
@@ -5329,7 +5351,8 @@ class FRCPostProcessor:
             success=True,
             gcode=finalize_gcode(gcode,
                                  allowed_words=self.gcode_dialect.get('allowed_words'),
-                                 controller_name=self.machine_controller),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=[],
             stats={
@@ -5891,7 +5914,8 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         success=True,
         gcode=finalize_gcode(gcode,
                              allowed_words=header_pp.gcode_dialect.get('allowed_words'),
-                             controller_name=header_pp.machine_controller),
+                             controller_name=header_pp.machine_controller,
+                             output_units=header_pp._output_units()),
         filename=filename,
         stats={
             'num_parts': len(part_jobs),

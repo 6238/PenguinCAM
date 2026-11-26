@@ -103,8 +103,17 @@ the coolant helpers, `_park_gcode`, and the `canned_drill_cycles` branch) rather
 being hard-coded. The `default` profile output must stay byte-identical for existing
 configs. Profiles that ship an `allowed_words` list must pass their own list for every
 program shape; the check fails generation loudly and never strips or rewrites words.
+Metric output (`output_units: mm`) is a conversion at the exit inside `finalize_gcode()`,
+never in the generators: keep the internals in inches and emit `G20`, and the converter
+handles the rest (see `tests/test_metric_output.py`).
 See `docs/ASSUMPTIONS.md` section 4 for the key reference and the EPL-4F
 profile. `AGENTS.md` at the repo root carries the same rules for any coding agent.
+
+### DXF Units
+Load every DXF through `dxf_geometry.read_dxf(path, target)`, never `ezdxf.readfile()`
+directly: it honors `$INSUNITS` so a mm/cm/m export is converted instead of read as
+inches. Any DXF the app or a test writes must declare its unit (`ezdxf.new(..., units=1)`
+for inch geometry), because `ezdxf.new()` defaults to meters. See `tests/test_dxf_units.py`.
 
 ### Best Practices
 When generating G-code comments:

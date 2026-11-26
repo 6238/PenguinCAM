@@ -49,7 +49,10 @@ def parse_header_metadata(text):
 
     m = re.search(r"\(Units:\s*(\w+)", text, re.IGNORECASE)
     if m:
-        meta["units"] = "mm" if m.group(1).lower().startswith("mm") else "inch"
+        # "(Units: Millimeters ...)" is what PenguinCAM writes; "mm" kept for hand-written
+        # files. (Previously only "mm" matched, so a metric program read as inches.)
+        word = m.group(1).lower()
+        meta["units"] = "mm" if word.startswith(("mm", "millimet")) else "inch"
     elif re.search(r"^\s*G21\b", text, re.MULTILINE):
         meta["units"] = "mm"
     elif re.search(r"^\s*G20\b", text, re.MULTILINE):
