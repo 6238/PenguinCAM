@@ -73,3 +73,61 @@ general G-code sender rather than importing it into Easel.
   default.
 * If you enable `park_position`, then (and only then) the program assumes machine Z=0 is a
   safe high position, since the park raises to `G53 Z<park_z>`.
+
+---
+
+## 4. Controller G-code Dialect
+
+The controller-specific words in the output (the opening modal lines, spindle start,
+dwells, coolant codes, program pause, program end) come from a **dialect** resolved per
+machine in `TeamConfig.gcode_dialect` (`CONTROLLER_PROFILES` in `team_config.py`):
+
+1. start from the `default` profile, which reproduces the historical output exactly
+   (modal lines `G17 G94 G91.1 G40 G49 G90`, `S<rpm> M3`, `G4` dwells, `M7`/`M8`/`M9`,
+   `M0`, `M30`);
+2. if `machine.controller` matches a profile name or alias (case-insensitive), overlay
+   that profile — currently `omio epl-4f` (aliases `omio epl4f`, `epl-4f`, `epl4f`);
+3. overlay any keys from the optional per-machine `machine.gcode:` YAML block (unknown
+   keys ignored; an explicit `null` means "omit that line").
+
+Dialect keys: `modal_setup` (list of lines emitted at program start), `spindle_on`
+(template with `{rpm}`; may never be omitted — null/empty keeps the profile value),
+`dwell` (false omits every `G4` line), `coolant_mist`, `coolant_flood`, `coolant_off`,
+`program_pause`, `program_end`, `canned_drill_cycles` (false expands the G83 peck drill
+into a plain `G0`/`G1` loop and emits no `G80`), `g53_park` (false never emits `G53`, even
+when `park_position` is configured). Override values are type-checked: code-string keys
+accept a string or null, bool keys accept booleans or `true`/`false`/`yes`/`no` strings,
+`modal_setup` accepts a list of strings, a single string, or null; any other type is
+ignored in favor of the profile value.
+
+**Omio EPL-4F** (EPL-Offline-4F box, used on several Omio machines — the profile is
+controller-specific, not machine-specific; official FAQ and command tables:
+https://www.omiocnc.com/tech-epl-offline.html) supports only `G0 G1 G2 G3 G17 G18 G19
+G20 G21 G54-G59 G81 G82 G83 G90 G91 G98 G99` and `M0 M3 M5 M8 M9 M10 M11` — no `G94`,
+`G91.1`, `G40`, `G49`, `G4`, `G53`, `G80`, `M7`, `M30`, and no `S` word in the official
+list. Its profile therefore emits a two-line modal setup (`G17`, `G90`), spindle start
+as bare `M3`, no dwells, `M8`/`M9` for flood coolant only, no `M30`, `M0` for pauses
+(the FAQ's tool-change answer confirms `M0` pauses and resumes on start), never `G53`
+(even if `park_position` is set), and peck drilling expanded into a `G0`/`G1` loop
+instead of `G83`/`G80` (the EPL-4F `G83` takes the peck depth in `I`, not `Q`, which is
+why the canned cycle is not used at all). Operator consequences:
+
+* **Set the spindle speed at the controller** — the official command list has no `S`
+  word. (If a given box does accept `S`, override `spindle_on: "S{rpm} M3"` in
+  `machine.gcode`.)
+* **Spin-up is gated on START, not on a dwell** — the EPL-4F has no `G4`, so where a
+  dwell would be emitted after spindle-on (program header, after each pause restart,
+  tube program headers), the profile instead emits
+  `M0  ; Wait for spindle to reach speed, then press START`. The operator sets the
+  speed at the controller, presses START, and presses START again once the spindle is
+  at speed — after an operator pause this means **pressing START twice** (once to
+  resume, once for the spin-up gate). If `program_pause` is explicitly set to null, no
+  gate is emitted either (and no error is raised for pause-free programs).
+* **Inch mode**: PenguinCAM output is inches (`G20`). Set controller parameter **#115
+  to "in"**; EPL boxes purchased before March 2021 do not support inch and cannot run
+  PenguinCAM output.
+
+A program that *needs* an operator pause (e.g. `pause_before_perimeter`, or the tube-flip
+pause in tube operations) cannot be generated for a controller with `program_pause: null`:
+generation raises a clear error telling the operator to disable the pause option or
+configure a pause code, instead of silently emitting a program that runs unattended.

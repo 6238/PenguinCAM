@@ -73,6 +73,316 @@ class TestControllerPortability(unittest.TestCase):
         self.assertIn('G53 G0 Z-0.5000', g)
 
 
+class TestGcodeDialect(unittest.TestCase):
+    """Controller G-code dialect (team_config.CONTROLLER_PROFILES + machine.gcode):
+    the default profile reproduces the historical output exactly, the Omio EPL-4F
+    profile strips words that controller does not support, and per-machine YAML
+    overrides (including explicit nulls) are honored."""
+
+    def _flat_gcode(self, cfg=None):
+        doc = ezdxf.new(); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)   # simple square
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg) if cfg else FRCPostProcessor(0.25, 0.157)
+            pp.apply_material_preset('aluminum')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            return pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').gcode
+        finally:
+            os.remove(path)
+
+    @staticmethod
+    def _cfg(machine=None, machining=None):
+        entry = {'name': 'M'}
+        if machine:
+            entry['machine'] = machine
+        if machining:
+            entry['machining'] = machining
+        return TeamConfig({'version': 2, 'default_machine': 'm',
+                           'machines': {'m': entry}})
+
+    @staticmethod
+    def _code_only(gcode):
+        """Non-comment part of each line (comments after ';' or inside parens stripped)."""
+        return '\n'.join(l.split(';')[0].split('(')[0] for l in gcode.splitlines())
+
+    @staticmethod
+    def _word(codes, word):
+        return re.search(rf'(?<![A-Za-z0-9.]){re.escape(word)}(?![0-9.])', codes)
+
+    def test_default_output_still_has_full_word_set(self):
+        g = self._flat_gcode()
+        self.assertIn('G94', g)
+        self.assertIn('G91.1', g)
+        self.assertRegex(g, r'S18000 M3')
+        self.assertIn('G4 P2', g)
+        self.assertIn('M30  ; Program end', g)
+        self.assertIn('(Arc centers: Incremental - G91.1)', g)
+
+    def test_omio_epl4f_profile_strips_unsupported_words(self):
+        g = self._flat_gcode(self._cfg(machine={'controller': 'Omio EPL-4F'}))
+        codes = self._code_only(g)
+        for word in ('G94', 'G91.1', 'G40', 'G49', 'G4', 'G53', 'M7', 'M30'):
+            self.assertIsNone(self._word(codes, word), f'{word} must not appear: {codes}')
+        self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', codes), 'no S word on EPL-4F')
+        for word in ('G17', 'G90', 'G20', 'G54', 'M3', 'M5'):
+            self.assertIsNotNone(self._word(codes, word), f'{word} must still appear')
+        self.assertNotIn('(Arc centers: Incremental - G91.1)', g)
+
+    def test_gcode_yaml_override_and_null_omit(self):
+        cfg = TeamConfig.from_yaml("""
+machine:
+  name: "Test"
+  controller: "Generic"
+  coolant: "Air"
+  gcode:
+    spindle_on: "M3 S{rpm}"
+    program_end: "M2"
+    coolant_off: null
+""")
+        g = self._flat_gcode(cfg)
+        codes = self._code_only(g)
+        self.assertRegex(g, r'M3 S18000  ; Spindle on')       # spindle_on template honored
+        self.assertIn('M2  ; Program end', g)                  # program_end override honored
+        self.assertIsNone(self._word(codes, 'M30'))
+        self.assertIsNotNone(self._word(codes, 'M7'))          # coolant_mist default kept
+        self.assertIsNone(self._word(codes, 'M9'))             # explicit null omits coolant-off
+
+    def test_epl4f_pause_before_perimeter_emits_m0(self):
+        # The official EPL-Offline-4F FAQ confirms M0 is supported, so the stock EPL-4F
+        # profile pauses with M0 instead of raising.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        g = self._flat_gcode(cfg)
+        codes = self._code_only(g)
+        self.assertIsNotNone(self._word(codes, 'M0'))
+        self.assertIn('M0  ; Program pause', g)
+        used = set()
+        for line in codes.splitlines():
+            used.update(re.findall(r'[GM]\d+(?:\.\d+)?', line))
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+        self.assertEqual(set(), used - self.EPL4F_ALLOWED)
+
+    def test_null_program_pause_override_still_raises_clear_error(self):
+        # The error path stays reachable: an explicit program_pause: null disables pausing.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F',
+                                 'gcode': {'program_pause': None}},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        with self.assertRaises(ValueError) as cm:
+            self._flat_gcode(cfg)
+        msg = str(cm.exception)
+        self.assertIn('Omio EPL-4F', msg)
+        self.assertIn('program_pause', msg)
+        self.assertTrue(all(ord(c) < 128 for c in msg), 'error message must be ASCII')
+
+    def test_epl4f_tube_facing_generates_with_flip_pause(self):
+        # Stock EPL-4F profile: the tube flip pause works (M0 per the official FAQ),
+        # and the program carries no G4 dwell, no M30, no G53, and no S word.
+        cfg = self._cfg(machine={'controller': 'epl4f'})       # alias resolves to EPL-4F
+        pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+        pp.apply_material_preset('aluminum')
+        result = pp.generate_tube_facing_gcode(tube_size='1x1', timestamp='2026-07-31 12:00')
+        self.assertTrue(result.success)
+        codes = self._code_only(result.gcode)
+        self.assertIsNone(self._word(codes, 'G4'))
+        self.assertIsNone(self._word(codes, 'M30'))
+        self.assertIsNone(self._word(codes, 'G53'))
+        self.assertIsNotNone(self._word(codes, 'M0'))
+        self.assertIsNotNone(self._word(codes, 'M3'))
+        for line in codes.splitlines():
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+
+    # Words the Omio EPL-4F controller supports (goal: nothing else in non-comment parts).
+    EPL4F_ALLOWED = {'G0', 'G1', 'G2', 'G3', 'G17', 'G18', 'G19', 'G20', 'G21',
+                     'G54', 'G55', 'G56', 'G57', 'G58', 'G59',
+                     'G81', 'G82', 'G83', 'G90', 'G91', 'G98', 'G99',
+                     'M0', 'M3', 'M5', 'M8', 'M9', 'M10', 'M11'}
+
+    def _peck_hole_gcode(self, cfg=None, hole_radius=0.079):
+        """Flat part with a small hole, which takes the peck-drill path."""
+        doc = ezdxf.new(); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)
+        msp.add_circle((2, 2), hole_radius)   # peck drill, not helical
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg) if cfg else FRCPostProcessor(0.25, 0.157)
+            pp.apply_material_preset('plywood')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            result = pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+            self.assertTrue(result.success)
+            return result.gcode, pp.cut_depth
+        finally:
+            os.remove(path)
+
+    def test_default_peck_hole_still_uses_g83_q_and_g80(self):
+        g, _ = self._peck_hole_gcode()
+        self.assertRegex(g, r'G83 .*Q\d')
+        self.assertIn('G80  ; Cancel canned cycle', g)
+
+    def test_epl4f_peck_hole_expands_to_g0_g1_only(self):
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'})
+        g, cut_depth = self._peck_hole_gcode(cfg)
+        codes = self._code_only(g)
+        # No canned cycle words at all on EPL-4F.
+        self.assertIsNone(self._word(codes, 'G83'))
+        self.assertIsNone(self._word(codes, 'G80'))
+        # Every emitted word is in the EPL-4F allowlist, and no S word.
+        used = set()
+        for line in codes.splitlines():
+            used.update(re.findall(r'[GM]\d+(?:\.\d+)?', line))
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+        self.assertEqual(set(), used - self.EPL4F_ALLOWED)
+        # The expanded peck loop reaches the final depth...
+        feed_z = [float(m.group(1)) for m in
+                  (re.match(r'G1 Z(-?[\d.]+)', l) for l in codes.splitlines()) if m]
+        self.assertTrue(feed_z)
+        self.assertAlmostEqual(cut_depth, min(feed_z), places=4)
+        # ...and ends the peck block back at the R plane (0.1 above material top = 0.35).
+        self.assertIn('G0 Z0.3500  ; Retract to R plane, clear chips', g)
+
+    def test_epl4f_nonpure_peck_hole_returns_to_full_depth_before_spiral(self):
+        # d=0.18 hole with a 0.157 tool: peck drill (d < 1.2x tool) but NOT pure
+        # (toolpath radius 0.0115 > tolerance), so a spiral clearing pass follows.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'})
+        g, cut_depth = self._peck_hole_gcode(cfg, hole_radius=0.09)
+        codes = self._code_only(g)
+        self.assertIn('(Spiral clear from center', g)   # non-pure: spiral really runs
+        lines = [l for l in g.splitlines()]
+        spiral_i = next(i for i, l in enumerate(lines) if l.startswith('(Spiral clear'))
+        first_spiral_move = next(i for i in range(spiral_i, len(lines))
+                                 if lines[i].split(';')[0].strip().startswith('G1 X'))
+        prev_code = next(lines[i].split(';')[0].strip() for i in range(first_spiral_move - 1, -1, -1)
+                         if lines[i].split(';')[0].strip() and not lines[i].lstrip().startswith('('))
+        # The last motion before the first spiral X/Y move feeds back down to full depth.
+        self.assertEqual(f'G1 Z{cut_depth:.4f} F35.0', prev_code)
+        # Canned-cycle path is untouched: default still has G83/G80 and no such line.
+        g_default, cut_depth_d = self._peck_hole_gcode(hole_radius=0.09)
+        self.assertIn('G80  ; Cancel canned cycle', g_default)
+        self.assertNotIn('Return to full depth for spiral clearing', g_default)
+
+    def test_epl4f_park_position_emits_no_g53(self):
+        park = {'x': 1.0, 'y': 2.0, 'z': -0.5}
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F', 'park_position': park})
+        g = self._flat_gcode(cfg)
+        self.assertNotIn('G53', self._code_only(g))
+        # Sanity: the default dialect still parks when park_position is set.
+        g_default = self._flat_gcode(self._cfg(machine={'park_position': park}))
+        self.assertIn('G53 G0 X1.0 Y2.0', g_default)
+
+    def _dialect(self, gcode, controller='Generic'):
+        return self._cfg(machine={'controller': controller, 'gcode': gcode}).gcode_dialect
+
+    def test_dialect_override_type_robustness(self):
+        # spindle_on may NOT be omitted: null/empty keeps the profile value.
+        self.assertEqual('S{rpm} M3', self._dialect({'spindle_on': None})['spindle_on'])
+        self.assertEqual('S{rpm} M3', self._dialect({'spindle_on': '   '})['spindle_on'])
+        self.assertEqual('M3', self._dialect({'spindle_on': 'M3'})['spindle_on'])
+        # Code-string keys: non-string, non-null values are ignored (profile kept)...
+        self.assertEqual('M9', self._dialect({'coolant_off': 123})['coolant_off'])
+        # ...while an explicit null still means "omit".
+        self.assertIsNone(self._dialect({'coolant_off': None})['coolant_off'])
+        # Newlines/CR collapse to a single space.
+        self.assertEqual('M2', self._dialect({'program_end': 'M2\r\n'})['program_end'])
+        # Bool keys accept real bools and true/false/yes/no strings; junk keeps profile.
+        self.assertIs(self._dialect({'dwell': 'no'})['dwell'], False)
+        self.assertIs(self._dialect({'dwell': 'FALSE'})['dwell'], False)
+        self.assertIs(self._dialect({'dwell': True})['dwell'], True)
+        self.assertIs(self._dialect({'dwell': 'banana'})['dwell'], True)
+        self.assertIs(self._dialect({'g53_park': 'no'})['g53_park'], False)
+        self.assertIs(self._dialect({'canned_drill_cycles': 1})['canned_drill_cycles'], True)
+        # modal_setup: string -> one-item list; null -> []; wrong type -> profile value.
+        self.assertEqual(['G17 G90'], self._dialect({'modal_setup': 'G17\nG90'})['modal_setup'])
+        self.assertEqual([], self._dialect({'modal_setup': None})['modal_setup'])
+        self.assertEqual(6, len(self._dialect({'modal_setup': 5})['modal_setup']))
+        # List items that are not strings are dropped, not stringified; empty ones too.
+        self.assertEqual([], self._dialect({'modal_setup': [None]})['modal_setup'])
+        self.assertEqual(['G90'], self._dialect({'modal_setup': [5, 'G90']})['modal_setup'])
+        self.assertEqual(['G17'], self._dialect({'modal_setup': ['   ', 'G17', {'x': 1}]})['modal_setup'])
+        # A non-dict gcode: block is ignored entirely.
+        cfg = self._cfg(machine={'controller': 'Generic', 'gcode': 'M0'})
+        self.assertEqual('M0', cfg.gcode_dialect['program_pause'])
+        self.assertEqual('S{rpm} M3', cfg.gcode_dialect['spindle_on'])
+
+    GATE_LINE = 'M0  ; Wait for spindle to reach speed, then press START'
+
+    def _epl4f(self, **machine):
+        machine.setdefault('controller', 'Omio EPL-4F')
+        return self._cfg(machine=machine)
+
+    def test_epl4f_spinup_gate_after_spindle_and_coolant(self):
+        # No G4 on EPL-4F: the spin-up wait becomes a pause gate, placed exactly where
+        # the G4 line would be - after spindle-on and after coolant-on.
+        g = self._flat_gcode(self._epl4f(coolant='Flood'))
+        self.assertIn(self.GATE_LINE, g)
+        lines = g.splitlines()
+        i_m3 = next(i for i, l in enumerate(lines) if l.split(';')[0].strip().startswith('M3'))
+        i_m8 = next(i for i, l in enumerate(lines) if l.split(';')[0].strip().startswith('M8'))
+        i_gate = next(i for i, l in enumerate(lines) if self.GATE_LINE in l)
+        self.assertLess(i_m3, i_m8)
+        self.assertLess(i_m8, i_gate)
+        self.assertIsNone(self._word(self._code_only(g), 'G4'))
+
+    def test_epl4f_multipart_job_has_single_header_gate(self):
+        cfg = self._epl4f()
+        parts = []
+        for name, x in (('A', 0.0), ('B', 6.0)):
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+            pp.apply_material_preset('plywood')
+            doc = ezdxf.new(); msp = doc.modelspace()
+            msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)
+            path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+            try:
+                pp.load_dxf(path)
+                pp.transform_coordinates('bottom-left', 0)
+                pp.identify_perimeter_and_pockets()
+                pp.classify_holes()
+                phases = pp.generate_part_phases()
+            finally:
+                os.remove(path)
+            parts.append({'name': name, 'place_x': x, 'place_y': 0.0, 'rotation': 0,
+                          'interior': phases['interior'], 'perimeter': phases['perimeter'],
+                          'tab_removal': phases['tab_removal']})
+        header_pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+        header_pp.apply_material_preset('plywood')
+        result = assemble_job_gcode(parts, header_pp=header_pp, timestamp='2026-06-30 12:00:00')
+        self.assertTrue(result.success)
+        # One gate in the shared header - not one per part.
+        self.assertEqual(1, result.gcode.count('Wait for spindle to reach speed'))
+
+    def test_epl4f_pause_program_has_operator_pause_plus_two_gates(self):
+        # pause_before_perimeter on EPL-4F: header gate + operator pause + restart gate.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        g = self._flat_gcode(cfg)
+        self.assertEqual(1, g.count('M0  ; Program pause'))
+        self.assertEqual(2, g.count('Wait for spindle to reach speed'))
+        self.assertIn('( No G4 dwell on this controller', g)
+
+    def test_no_dwell_no_pause_emits_no_gate_and_no_error(self):
+        # dwell false + program_pause null: no gate, and a pause-free program still
+        # generates without raising.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F',
+                                 'gcode': {'program_pause': None}})
+        g = self._flat_gcode(cfg)
+        self.assertNotIn('Wait for spindle to reach speed', g)
+        self.assertIsNone(self._word(self._code_only(g), 'G4'))
+
+    def test_epl4f_aliases_resolve(self):
+        for alias in ('omio epl4f', 'epl-4f', 'epl4f', 'epl-offline-4f',
+                      'omio epl-offline-4f', 'omio-epl-4f', 'epl 4f', ' OMIO EPL-4F '):
+            dialect = self._cfg(machine={'controller': alias}).gcode_dialect
+            self.assertEqual('M3', dialect['spindle_on'], alias)
+            self.assertIs(dialect['g53_park'], False, alias)
+            self.assertIs(dialect['canned_drill_cycles'], False, alias)
+            self.assertEqual('M0', dialect['program_pause'], alias)
+
+
 class TestFirstPlungeClearanceRapid(unittest.TestCase):
     """At job start the tool sits up at safe_height (which can be several inches, well
     above any fixture). The FIRST feature must rapid (G0) down to the clearance plane
