@@ -73,6 +73,7 @@ from frc_cam_postprocessor import (
 # Import team config management
 from team_config import TeamConfig, DEFAULT_TOOL_DIAMETER_IN
 from config_validation import validate_and_sanitize_config, ConfigValidationError
+from gcode_hygiene import ControllerGcodeError
 
 # ============================================================================
 # File Token Manager - Secure file access with random tokens
@@ -1130,6 +1131,10 @@ def process_file():
             actual_filename = result.filename
             output_token = file_token_manager.register_file(output_path, actual_filename)
 
+        except ControllerGcodeError:
+            # Controller-dialect errors (no pause code, allowed_words violation) must
+            # reach the route-level handler as a 400; other ValueErrors stay 500s here.
+            raise
         except Exception as e:
             log(f"❌ Post-processor API error: {e}")
             log(traceback.format_exc())
@@ -1196,6 +1201,10 @@ def process_file():
 
         return jsonify(response_data)
 
+    except ControllerGcodeError as e:
+        # Controller-dialect errors (missing pause code, allowed_words violation):
+        # the message IS the user-facing answer, no "invalid parameter" prefix.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:
@@ -1381,6 +1390,10 @@ def process_job():
             'warnings': job_warnings,
         })
 
+    except ControllerGcodeError as e:
+        # Controller-dialect errors (missing pause code, allowed_words violation):
+        # the message IS the user-facing answer, no "invalid parameter" prefix.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:

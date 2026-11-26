@@ -95,10 +95,27 @@ Dialect keys: `modal_setup` (list of lines emitted at program start), `spindle_o
 `dwell` (false omits every `G4` line), `coolant_mist`, `coolant_flood`, `coolant_off`,
 `program_pause`, `program_end`, `canned_drill_cycles` (false expands the G83 peck drill
 into a plain `G0`/`G1` loop and emits no `G80`), `g53_park` (false never emits `G53`, even
-when `park_position` is configured). Override values are type-checked: code-string keys
-accept a string or null, bool keys accept booleans or `true`/`false`/`yes`/`no` strings,
-`modal_setup` accepts a list of strings, a single string, or null; any other type is
-ignored in favor of the profile value.
+when `park_position` is configured), and `allowed_words` (see below). Override values are
+type-checked: code-string keys accept a string or null, bool keys accept booleans or
+`true`/`false`/`yes`/`no` strings, `modal_setup` accepts a list of strings, a single
+string, or null; any other type is ignored in favor of the profile value.
+
+**`allowed_words` — the safety net.** A per-controller allowlist of G/M/S/T words. The
+`default` profile has none (`null` = no check, so existing configs are unaffected); the
+`omio epl-4f` profile ships the official Omio list plus `M0` from the FAQ. If a generated
+program would contain a word not on the list, generation **fails** with a
+`GCodeWordError` naming each offending word and its line — words are NEVER stripped or
+rewritten (silently dropping e.g. a `G80` changes machine behavior). To build a list for
+a custom controller, paste the manual's G/M codes as a list or one space/comma-separated
+string (`allowed_words: "G0 G1 G2 G3 G17 ..."`); entries are uppercased and normalized
+numerically (`G00` = `G0`, `M03` = `M3`; decimals kept, so `G91.1` stays distinct from
+`G91`), and the bare letters `S`/`T` allow any S/T word. `null` disables the check (also
+for a profile that ships a list); a list — even empty or all-invalid — means **enforce**
+(fail closed). Only G/M codes (by number) and S/T words are checked, after stripping
+comments; other address letters (`X Y Z I J K R F P Q ...`) are out of scope, since a word
+allowlist cannot see parameter-level differences (e.g. the EPL-4F `G83` takes `I`, not
+`Q`). The check runs in `finalize_gcode()` on the final program and surfaces to the user
+as an HTTP 400, like the missing-pause error.
 
 **Omio EPL-4F** (EPL-Offline-4F box, used on several Omio machines — the profile is
 controller-specific, not machine-specific; official FAQ and command tables:

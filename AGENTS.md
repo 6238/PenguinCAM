@@ -64,8 +64,11 @@ Any new controller-specific word must go through the dialect helpers in
 
 The `default` profile must keep output BYTE-IDENTICAL to the historical behavior for
 existing configs (Mach3/Mach4/Generic, v1 and v2) - verify by diffing generated output
-against a pristine checkout. See `docs/ASSUMPTIONS.md` section 4 ("Controller G-code
-Dialect") for the key reference, the EPL-4F profile, and operator caveats.
+against a pristine checkout. Profiles that ship an `allowed_words` list (e.g. `omio
+epl-4f`) must pass their own list for every program shape (flat, job, tube); the check
+fails generation loudly and NEVER strips or rewrites words. See `docs/ASSUMPTIONS.md`
+section 4 ("Controller G-code Dialect") for the key reference, the EPL-4F profile, and
+operator caveats.
 
 ## Architecture
 

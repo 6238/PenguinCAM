@@ -101,7 +101,9 @@ dialect helpers in `frc_cam_postprocessor.py` (`_modal_setup_gcode`, `_spindle_o
 `_spindle_wait_gcode`, `_dwell_gcode`, `_program_pause_gcode`, `_program_end_gcode`,
 the coolant helpers, `_park_gcode`, and the `canned_drill_cycles` branch) rather than
 being hard-coded. The `default` profile output must stay byte-identical for existing
-configs. See `docs/ASSUMPTIONS.md` section 4 for the key reference and the EPL-4F
+configs. Profiles that ship an `allowed_words` list must pass their own list for every
+program shape; the check fails generation loudly and never strips or rewrites words.
+See `docs/ASSUMPTIONS.md` section 4 for the key reference and the EPL-4F
 profile. `AGENTS.md` at the repo root carries the same rules for any coding agent.
 
 ### Best Practices

@@ -26,7 +26,7 @@ from shapely.ops import unary_union
 
 # Local modules
 from dxf_geometry import entities_to_closed_paths, polygon_from_path, sample_spline
-from gcode_hygiene import finalize_gcode
+from gcode_hygiene import finalize_gcode, ControllerGcodeError
 from team_config import TeamConfig
 
 
@@ -1602,7 +1602,9 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -1746,7 +1748,7 @@ class FRCPostProcessor:
         program that NEEDS a pause must fail loudly instead of running unattended."""
         code = self.gcode_dialect.get('program_pause')
         if not code:
-            raise ValueError(
+            raise ControllerGcodeError(
                 f"Controller '{self.machine_controller}' has no program-pause code configured "
                 "(machine.gcode.program_pause). Disable the pause option, or set program_pause "
                 '(e.g. "M0") if your controller supports it.'
@@ -2743,7 +2745,9 @@ class FRCPostProcessor:
 
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -4995,7 +4999,9 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller),
             filename=filename,
             warnings=[],
             stats={
@@ -5321,7 +5327,9 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller),
             filename=filename,
             warnings=[],
             stats={
@@ -5519,12 +5527,12 @@ class FRCPostProcessor:
             else:
                 y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube (tube sits on sacrifice board at Z=0)
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 1: before flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}" Phase 1: before flip )')
         else:
             # Phase 2: Cut at tube_length + tool radius compensation (no facing offset)
             y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 2: after flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}" Phase 2: after flip )')
 
         # For cut to length, the tool's -Y edge defines the kept part boundary
         # (opposite of tube facing where +Y edge defines the face)
@@ -5881,7 +5889,9 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
 
     return PostProcessorResult(
         success=True,
-        gcode=finalize_gcode(gcode),
+        gcode=finalize_gcode(gcode,
+                             allowed_words=header_pp.gcode_dialect.get('allowed_words'),
+                             controller_name=header_pp.machine_controller),
         filename=filename,
         stats={
             'num_parts': len(part_jobs),

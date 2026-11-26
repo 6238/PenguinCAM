@@ -388,6 +388,175 @@ machine:
             self.assertEqual('M0', dialect['program_pause'], alias)
 
 
+class TestAllowedWords(unittest.TestCase):
+    """The allowed_words safety net: a per-controller allowlist of G/M/S/T words.
+    Offenders fail generation loudly (GCodeWordError); nothing is ever stripped."""
+
+    def _cfg(self, machine):
+        return TeamConfig({'version': 2, 'default_machine': 'm',
+                           'machines': {'m': {'name': 'M', 'machine': machine}}})
+
+    def _rich_pp(self, cfg):
+        """Processor loaded with a part exercising every feature: perimeter, pocket,
+        helical hole, pure peck hole, non-pure peck hole."""
+        doc = ezdxf.new(); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (6, 0), (6, 6), (0, 6)], close=True)      # perimeter
+        msp.add_lwpolyline([(4, 4), (5, 4), (5, 5), (4, 5)], close=True)        # pocket
+        msp.add_circle((1.5, 1.5), 0.30)   # d=0.60 -> helical
+        msp.add_circle((1.5, 4.5), 0.079)  # d=0.158 -> pure peck
+        msp.add_circle((4.5, 1.5), 0.09)   # d=0.18 -> peck + spiral
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+            pp.apply_material_preset('plywood')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            return pp
+        finally:
+            os.remove(path)
+
+    def test_default_profile_has_no_check(self):
+        self.assertIsNone(TeamConfig().gcode_dialect['allowed_words'])
+
+    def test_epl4f_profile_passes_its_own_allowed_words(self):
+        # Every program shape must self-check against the profile's list.
+        cfg = self._cfg({'controller': 'Omio EPL-4F', 'coolant': 'Flood'})
+        cfg_pause = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M',
+            'machine': {'controller': 'Omio EPL-4F', 'coolant': 'Flood'},
+            'machining': {'fixturing': {'pause_before_perimeter': True}}}}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+        pp = self._rich_pp(cfg_pause)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+        # 2-part job (header_pp carries the dialect)
+        p1, p2 = self._rich_pp(cfg), self._rich_pp(cfg)
+        parts = []
+        for name, x in (('A', 0.0), ('B', 8.0)):
+            phases = p1.generate_part_phases() if name == 'A' else p2.generate_part_phases()
+            parts.append({'name': name, 'place_x': x, 'place_y': 0.0, 'rotation': 0,
+                          'interior': phases['interior'], 'perimeter': phases['perimeter'],
+                          'tab_removal': phases['tab_removal']})
+        job = assemble_job_gcode(parts, header_pp=p1, timestamp='2026-06-30 12:00:00')
+        self.assertTrue(job.success)
+        # Tube facing and tube pattern
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_tube_facing_gcode(tube_size='1x1', timestamp='2026-07-31 12:00').success)
+        pp = self._rich_pp(cfg)
+        r = pp.generate_tube_pattern_gcode(tube_height=1.0, square_end=True, cut_to_length=True,
+                                           tube_width=1.0, tube_length=12.0,
+                                           timestamp='2026-07-31 12:00')
+        self.assertTrue(r.success)
+
+    def test_enforcement_names_word_and_line(self):
+        from gcode_hygiene import GCodeWordError
+        cfg = self._cfg({'controller': 'Generic',
+                         'gcode': {'allowed_words': ['G0', 'G1', 'G17', 'G20', 'G54', 'G90',
+                                                     'M3', 'M5', 'M30']}})  # no G94/G91.1/G40/G49
+        pp = self._rich_pp(cfg)
+        with self.assertRaises(GCodeWordError) as cm:
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+        msg = str(cm.exception)
+        self.assertIn('G94', msg)
+        self.assertIn('allowed_words', msg)
+        self.assertIn('line ', msg)
+        self.assertTrue(all(ord(c) < 128 for c in msg))
+
+    def test_s_word_requires_bare_s_entry(self):
+        from gcode_hygiene import GCodeWordError
+        base = {'controller': 'Omio EPL-4F', 'gcode': {'spindle_on': 'S{rpm} M3'}}
+        pp = self._rich_pp(self._cfg(dict(base)))
+        with self.assertRaises(GCodeWordError) as cm:
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+        self.assertIn('S (', str(cm.exception))
+        # Adding the bare letter "S" to the profile's list lets it pass.
+        cfg = self._cfg({'controller': 'Omio EPL-4F',
+                         'gcode': {'spindle_on': 'S{rpm} M3',
+                                   'allowed_words': 'G0 G1 G2 G3 G17 G20 G54 G90 M0 M3 M5 M8 M9 S'}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+
+    def test_null_disables_check_even_for_profile_with_list(self):
+        cfg = self._cfg({'controller': 'Omio EPL-4F',
+                         'gcode': {'allowed_words': None, 'spindle_on': 'S{rpm} M3'}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+
+    def test_empty_list_fails_closed(self):
+        from gcode_hygiene import GCodeWordError
+        cfg = self._cfg({'controller': 'Generic', 'gcode': {'allowed_words': []}})
+        pp = self._rich_pp(cfg)
+        with self.assertRaises(GCodeWordError):
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+
+    def test_normalization_forms(self):
+        # Single string of words split on spaces/commas; entries uppercased, leading
+        # zeros removed numerically, decimals kept; invalid entries dropped.
+        d = self._cfg({'controller': 'Generic',
+                       'gcode': {'allowed_words': 'G0, G1 g01 M03 G91.1 S bogus 5'}}).gcode_dialect
+        self.assertEqual(('G0', 'G1', 'G91.1', 'M3', 'S'), d['allowed_words'])
+        d = self._cfg({'controller': 'Generic',
+                       'gcode': {'allowed_words': ['G00', 'M03']}}).gcode_dialect
+        self.assertEqual(('G0', 'M3'), d['allowed_words'])
+
+    def test_word_extraction_rules(self):
+        from gcode_hygiene import find_disallowed_words
+        # G00/G01 equivalence: emitted G0 matches listed G00.
+        self.assertEqual([], find_disallowed_words(['G0 X1', 'G1 Y1'], ('G00', 'G01')))
+        # G91.1 stays distinct from G91.
+        self.assertEqual([('G91.1', 1, 'G91.1')], find_disallowed_words(['G91.1'], ('G91',)))
+        self.assertEqual([], find_disallowed_words(['G91.1'], ('G91.1',)))
+        # Words inside paren or ';' comments are ignored; lowercase words are caught.
+        self.assertEqual([], find_disallowed_words(['(G94 G53 in a comment)  ; M30 too',
+                                                    'g0 x0'], ('G0',)))
+        self.assertEqual([('G53', 1, 'G53 G0 Z-1')],
+                         find_disallowed_words(['G53 G0 Z-1'], ('G0',)))
+        # S/T words check against the bare letter only.
+        self.assertEqual([('S', 1, 'S18000 M3')], find_disallowed_words(['S18000 M3'], ('M3',)))
+        self.assertEqual([], find_disallowed_words(['S18000 M3', 'T2'], ('M3', 'S', 'T')))
+        # Other address letters (X Y Z F R Q ...) are not checked.
+        self.assertEqual([], find_disallowed_words(['G0 X1 Y2 Z-3 F75 R0.5 Q0.05'], ('G0',)))
+
+    def test_malformed_entries_and_words_cannot_crash(self):
+        from gcode_hygiene import normalize_allowed_words, find_disallowed_words
+        # Malformed allowed-list entries are dropped like any invalid entry, not crashes.
+        self.assertEqual((), normalize_allowed_words(['G..', 'G1.2.3', 'M.', 'G', 5]))
+        self.assertEqual(('G1',), normalize_allowed_words(['G1.', 'G1']))   # entry G1. is invalid, G1 kept
+        # "G1." as a program word reads as G1.
+        self.assertEqual([], find_disallowed_words(['G1. X0'], ('G1',)))
+        self.assertEqual([('G1', 1, 'G1. X0')], find_disallowed_words(['G1. X0'], ('G0',)))
+
+    def test_oversized_and_malformed_words_fail_closed(self):
+        from gcode_hygiene import normalize_allowed_words, find_disallowed_words
+        # An overflow-sized entry is dropped without crashing (bounded to 4+4 digits).
+        self.assertEqual((), normalize_allowed_words(['G' + '9' * 400, 'M' + '0' * 400]))
+        self.assertEqual(('G1234', 'M9999'), normalize_allowed_words(['G1234', 'M9999']))
+        self.assertEqual((), normalize_allowed_words(['G12345']))           # 5 digits: invalid
+        # When enforcing, an oversized or malformed program word is an OFFENDER (raw
+        # token text), never silently skipped and never a crash.
+        big = 'G' + '9' * 400
+        self.assertEqual([(big, 1, big)], find_disallowed_words([big], ('G0',)))
+        self.assertEqual([('G1.2.3', 1, 'G1.2.3')], find_disallowed_words(['G1.2.3'], ('G0',)))
+        self.assertEqual([('G..', 1, 'G.. X0')], find_disallowed_words(['G.. X0'], ('G0',)))
+        self.assertEqual([('G', 1, 'G X0')], find_disallowed_words(['G X0'], ('G0',)))  # bare G letter
+        # A lone dot is not a number: G./M./S./T. are each reported as offenders, even
+        # when the allowed list contains the otherwise-matching word.
+        for tok in ('G.', 'M.', 'S.', 'T.'):
+            allowed = ('G0', 'M0', 'S', 'T') if tok[0] in 'GM' else ('S', 'T', 'G0', 'M0')
+            self.assertEqual([(tok, 1, tok + ' X0')],
+                             find_disallowed_words([tok + ' X0'], allowed))
+        # ...but a well-formed word still normalizes (G91.10 == G91.1, distinct from G91).
+        self.assertEqual([], find_disallowed_words(['G91.10'], ('G91.1',)))
+        self.assertEqual([('G91.1', 1, 'G91.10')], find_disallowed_words(['G91.10'], ('G91',)))
+        # And the dialect property itself survives a hostile entry without crashing.
+        cfg = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'machine': {'controller': 'Generic',
+                                     'gcode': {'allowed_words': ['G' + '9' * 400, 'G0']}}}}})
+        self.assertEqual(('G0',), cfg.gcode_dialect['allowed_words'])
+
+
 class TestFirstPlungeClearanceRapid(unittest.TestCase):
     """At job start the tool sits up at safe_height (which can be several inches, well
     above any fixture). The FIRST feature must rapid (G0) down to the clearance plane

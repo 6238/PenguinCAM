@@ -11,6 +11,8 @@ import re
 import yaml
 from typing import Optional, Dict, Any
 
+from gcode_hygiene import normalize_allowed_words
+
 
 # =============================================================================
 # LENGTH PARSING (units in config values)
@@ -286,6 +288,7 @@ CONTROLLER_PROFILES = {
         'program_end': 'M30',         # null -> no program-end line
         'canned_drill_cycles': True,  # False -> expand G83 peck drill into G0/G1, no G80
         'g53_park': True,             # False -> never emit G53 park, even with park_position
+        'allowed_words': None,        # None -> no word check; a list means enforce (fail loud)
     },
     # Omio EPL-4F (EPL-Offline-4F box, used on several Omio machines - this profile is
     # controller-specific, not machine-specific). Official FAQ/tables:
@@ -311,6 +314,13 @@ CONTROLLER_PROFILES = {
         # drilling is emitted as an expanded G0/G1 loop instead of a canned cycle.
         'canned_drill_cycles': False,
         'g53_park': False,
+        # Official EPL-Offline-4F command tables + FAQ (M0), no S word.
+        'allowed_words': [
+            'G0', 'G1', 'G2', 'G3', 'G17', 'G18', 'G19', 'G20', 'G21',
+            'G54', 'G55', 'G56', 'G57', 'G58', 'G59',
+            'G81', 'G82', 'G83', 'G90', 'G91', 'G98', 'G99',
+            'M0', 'M3', 'M5', 'M8', 'M9', 'M10', 'M11',
+        ],
     },
 }
 
@@ -355,6 +365,21 @@ def _parse_dialect_bool(value):
         if text in ('false', 'no'):
             return False
     return None
+
+
+def _clean_dialect_allowed_words(value, fallback):
+    """Normalize an allowed_words override: None disables the check entirely (also for
+    a profile that ships a list); a list of entry strings, or a single string of words
+    separated by spaces/commas (for pasting a manual's list). Entries are normalized
+    later by normalize_allowed_words; invalid entries are dropped there, and an empty
+    result still means "enforce" (fail closed). Any other type keeps the profile value."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [w for w in re.split(r'[,\s]+', value) if w]
+    if isinstance(value, list):
+        return value
+    return copy.deepcopy(fallback)
 
 
 def _clean_dialect_modal_setup(value, fallback):
@@ -700,6 +725,8 @@ class TeamConfig:
                 value = overrides[key]
                 if key == 'modal_setup':
                     dialect[key] = _clean_dialect_modal_setup(value, dialect[key])
+                elif key == 'allowed_words':
+                    dialect[key] = _clean_dialect_allowed_words(value, dialect[key])
                 elif key in DIALECT_BOOL_KEYS:
                     parsed = _parse_dialect_bool(value)
                     if parsed is not None:
@@ -713,6 +740,10 @@ class TeamConfig:
                         continue  # spindle_on may NOT be omitted: null/empty keeps profile
                     dialect[key] = cleaned
                 # unknown keys never reach here (loop is over known dialect keys)
+
+        # Store allowed_words normalized (sorted tuple); None stays None (no check).
+        if dialect.get('allowed_words') is not None:
+            dialect['allowed_words'] = normalize_allowed_words(dialect['allowed_words'])
         return dialect
 
     @property
@@ -1121,6 +1152,8 @@ machine:
   #   program_end: "M30"           # null -> no program-end line
   #   canned_drill_cycles: true    # false -> expand G83 peck drill into G0/G1, no G80
   #   g53_park: true               # false -> never emit G53, even with park_position
+  #   allowed_words: null          # list (or space/comma-separated string) of allowed G/M/S/T
+  #                                # words; offending words FAIL generation; null = no check
 
 # =============================================================================
 # GENERAL MACHINING PREFERENCES

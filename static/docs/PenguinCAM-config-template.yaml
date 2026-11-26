@@ -76,6 +76,9 @@ machines:
       #   program_end: "M30"              # null -> no program-end line
       #   canned_drill_cycles: true       # false -> expand G83 peck drill into G0/G1, no G80
       #   g53_park: true                  # false -> never emit G53, even with park_position
+      #   allowed_words: null             # list (or space/comma-separated string) of allowed
+      #                                   # G/M/S/T words; offending words FAIL generation;
+      #                                   # null = no check, empty list = fail closed
 
     # Default tooling for this machine
     default_tool:

@@ -21,8 +21,9 @@ Rules enforced, all from CLAUDE.md's "G-code Generation Rules":
 """
 
 import os
+import re
 import unicodedata
-from typing import Iterable, List, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 # Characters that show up in measurements and machining notes, with the ASCII the
 # controller can actually read. Anything not listed is transliterated by Unicode
@@ -55,6 +56,103 @@ STRICT = os.environ.get('PENGUINCAM_STRICT_GCODE', '') not in ('', '0', 'false')
 
 class GCodeHygieneError(AssertionError):
     """Raised by `finalize_gcode` in strict mode when a line needed repair."""
+
+
+class ControllerGcodeError(ValueError):
+    """A user-facing error about the controller dialect: the controller cannot run the
+    requested program (missing pause code, allowed_words violation). Flask routes
+    report these as a 400 with the message, not a 500."""
+
+
+class GCodeWordError(ControllerGcodeError):
+    """Raised by `finalize_gcode` when an allowed_words list is set and a program line
+    uses a G/M/S/T word not on the list. Never a repair: words are never stripped or
+    rewritten."""
+
+
+# A word token: a G/M/S/T letter followed by a run of digits/dots. (The preceding-letter
+# check and the number validation happen in code, so these literals stay lint-clean.)
+_WORD_RE = re.compile(r'[GMST][\d.]*')
+# An allowed-list entry: G<number> or M<number> with a bounded number, or the bare
+# letters S / T. Anything else is an invalid entry and is dropped. The 4-digit bound
+# keeps hostile configs from pushing huge numbers through normalization.
+_ENTRY_RE = re.compile(r'^[GM]\d{1,4}(\.\d{1,4})?$')
+
+
+def _normalize_word(letter: str, number: Optional[str]) -> Optional[str]:
+    """Normalize a word for comparison, as pure string math (no float(), so arbitrarily
+    long numbers cannot overflow): integer part with leading zeros stripped (keep "0"),
+    decimal part with trailing zeros stripped (dot dropped when empty). So G00 -> G0,
+    M03 -> M3, G1. -> G1, G91.10 -> G91.1, and G91.1 stays distinct from G91. A missing
+    number (bare S/T letter) normalizes to the letter. Returns None when the number is
+    not a well-formed G-code number (e.g. "1.2.3", "..")."""
+    if number is None:
+        return letter
+    if not any(ch.isdigit() for ch in number):
+        return None                     # a lone "." is not a number: fail closed
+    parts = number.split('.')
+    if len(parts) > 2:
+        return None
+    int_part = parts[0] or '0'          # ".5" reads as "0.5"
+    dec_part = parts[1] if len(parts) == 2 else ''
+    if not int_part.isdigit() or (dec_part and not dec_part.isdigit()):
+        return None
+    int_norm = int_part.lstrip('0') or '0'
+    dec_norm = dec_part.rstrip('0')
+    return f'{letter}{int_norm}.{dec_norm}' if dec_norm else f'{letter}{int_norm}'
+
+
+def normalize_allowed_words(entries: Iterable) -> Tuple[str, ...]:
+    """Normalize allowed_words entries to a sorted tuple. Entries must be strings:
+    G<number>/M<number> (normalized like _normalize_word) or the bare letters "S"/"T"
+    (allow any S / T word). Invalid entries are dropped. An empty result still means
+    "enforce" (fail closed) - disabling the check is a separate null, not an empty list."""
+    allowed = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        text = entry.strip().upper()
+        if text in ('S', 'T'):
+            allowed.add(text)
+            continue
+        if _ENTRY_RE.match(text):
+            word = _normalize_word(text[0], text[1:])
+            if word:
+                allowed.add(word)
+    return tuple(sorted(allowed))
+
+
+def find_disallowed_words(lines: Iterable[str], allowed: Iterable[str]):
+    """Check G/M/S/T words against an allowlist. Returns (word, line_number, line_text)
+    for the FIRST occurrence of each offending word.
+
+    Parenthesis and ';' comments are stripped first (words in comments don't count).
+    Only G/M codes (by normalized number) and S/T words are checked; other address
+    letters (X Y Z I J K R F P Q ...) are out of scope - a word allowlist cannot see
+    parameter-level differences (e.g. a controller whose G83 takes I, not Q). The check
+    fails CLOSED: a G/M/S/T token that does not normalize (bare G/M letter, malformed or
+    oversized number) is reported by its raw token text as an offender."""
+    allowed = set(normalize_allowed_words(allowed))
+    offenders = {}
+    for number, raw in enumerate(lines, 1):
+        code = raw.split(';', 1)[0]
+        code = re.sub(r'\([^)]*\)', ' ', code).upper()
+        for m in _WORD_RE.finditer(code):
+            if m.start() > 0 and code[m.start() - 1].isalpha():
+                continue  # part of a longer word, not a G/M/S/T address
+            token = m.group(0)
+            letter, digits = token[0], token[1:]
+            # Fail closed: a token that cannot be a valid word (bare G/M letter, or a
+            # malformed/oversized number) is reported by its raw token text.
+            if letter in 'ST':
+                word = letter if _normalize_word(letter, digits or None) is not None else token
+            elif not digits:
+                word = token
+            else:
+                word = _normalize_word(letter, digits) or token
+            if word not in allowed and word not in offenders:
+                offenders[word] = (number, raw.strip())
+    return [(word, num, text) for word, (num, text) in offenders.items()]
 
 
 def _rstrip(out: List[str]) -> None:
@@ -178,12 +276,19 @@ def find_violations(lines: Iterable[str]) -> List[str]:
     return problems
 
 
-def finalize_gcode(lines: Sequence[str], strict: bool = None) -> str:
+def finalize_gcode(lines: Sequence[str], strict: bool = None,
+                   allowed_words: Optional[Iterable[str]] = None,
+                   controller_name: Optional[str] = None) -> str:
     """Join emitted G-code lines into the final program, scrubbed and machine-safe.
 
     This is the single exit through which every generated program passes. In strict
     mode it raises `GCodeHygieneError` instead of repairing, naming the offending
     lines so the source that produced them can be fixed.
+
+    When `allowed_words` is not None, every G/M/S/T word in the scrubbed program is
+    checked against the list (in BOTH strict and non-strict mode - this is a safety
+    net, not a repair) and a `GCodeWordError` is raised naming the offending words and
+    lines. Words are never stripped or rewritten. None means no check.
     """
     if strict is None:
         strict = STRICT
@@ -194,4 +299,19 @@ def finalize_gcode(lines: Sequence[str], strict: bool = None) -> str:
                 f'{len(problems)} G-code line(s) would need scrubbing before reaching a '
                 f'controller - fix the source that emits them:\n' + '\n'.join(problems)
             )
-    return '\n'.join(scrub_gcode_line(line) for line in lines)
+    scrubbed = [scrub_gcode_line(line) for line in lines]
+    if allowed_words is not None:
+        offenders = find_disallowed_words(scrubbed, allowed_words)
+        if offenders:
+            shown = offenders[:10]
+            listing = ', '.join(f'{w} (line {n}: "{text}")' for w, n, text in shown)
+            if len(offenders) > len(shown):
+                listing += f', (+{len(offenders) - len(shown)} more)'
+            who = f"controller '{controller_name}'" if controller_name else 'the configured controller'
+            raise GCodeWordError(
+                f'This program uses G-code words that {who} does not support per its '
+                f'allowed_words list: {listing}. Fix the controller\'s machine.gcode '
+                'settings (e.g. modal_setup, spindle_on, dwell, canned_drill_cycles) or '
+                'add the word to allowed_words if the controller supports it.'
+            )
+    return '\n'.join(scrubbed)

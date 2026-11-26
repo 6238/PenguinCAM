@@ -118,6 +118,65 @@ class TestProcessJobRoute(unittest.TestCase):
         resp = self.client.post('/process-job', data={}, content_type='multipart/form-data')
         self.assertEqual(resp.status_code, 400)
 
+    def test_allowed_words_violation_is_a_400_with_message(self):
+        # A config whose allowed_words list omits G94 must fail the job with a 400
+        # naming the word, not a 500 - same surfacing as the pause ValueError.
+        with self.client.session_transaction() as sess:
+            sess['upload_config_data'] = {
+                'version': 2, 'default_machine': 'm',
+                'machines': {'m': {'name': 'M', 'machine': {
+                    'controller': 'Generic',
+                    'gcode': {'allowed_words': 'G0 G1 G17 G20 G54 G90 M3 M5 M30'}}}}}
+        a = _square_dxf_bytes(4.0)
+        resp = self._post_job(parts=[{'file_index': 0, 'name': 'A', 'place_x': 0,
+                                      'place_y': 0, 'rotation': 0}],
+                              files={'file_0': a})
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        payload = resp.get_json()
+        self.assertIn('G94', payload['error'])
+        self.assertIn('allowed_words', payload['error'])
+        # Controller errors are not mislabelled as parameter errors.
+        self.assertNotIn('Invalid parameter value', payload['error'])
+
+    def test_process_route_allowed_words_violation_is_a_400(self):
+        with self.client.session_transaction() as sess:
+            sess['upload_config_data'] = {
+                'version': 2, 'default_machine': 'm',
+                'machines': {'m': {'name': 'M', 'machine': {
+                    'controller': 'Generic',
+                    'gcode': {'allowed_words': 'G0 G1 G17 G20 G54 G90 M3 M5 M30'}}}}}
+        a = _square_dxf_bytes(4.0)
+        resp = self.client.post('/process', data={
+            'file': (io.BytesIO(a), 'part.dxf'),
+            'material': 'plywood', 'thickness': '0.25', 'tool_diameter': '0.157',
+            'timestamp': '2026-06-30 12:00:00',
+        }, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        payload = resp.get_json()
+        self.assertIn('G94', payload['error'])
+        self.assertNotIn('Invalid parameter value', payload['error'])
+
+    def test_process_route_missing_pause_is_a_400_with_message(self):
+        # program_pause: null + pause_before_perimeter -> ControllerGcodeError, 400,
+        # message unprefixed.
+        with self.client.session_transaction() as sess:
+            sess['upload_config_data'] = {
+                'version': 2, 'default_machine': 'm',
+                'machines': {'m': {'name': 'M',
+                                   'machine': {'controller': 'Generic',
+                                               'gcode': {'program_pause': None}},
+                                   'machining': {'fixturing': {'pause_before_perimeter': True}}}}}
+        a = _square_dxf_bytes(4.0)
+        resp = self.client.post('/process', data={
+            'file': (io.BytesIO(a), 'part.dxf'),
+            'material': 'plywood', 'thickness': '0.25', 'tool_diameter': '0.157',
+            'timestamp': '2026-06-30 12:00:00',
+        }, content_type='multipart/form-data')
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+        payload = resp.get_json()
+        self.assertIn('program_pause', payload['error'])
+        self.assertNotIn('Invalid parameter value', payload['error'])
+
 
 class TestPartOutlineRoute(unittest.TestCase):
     def setUp(self):
