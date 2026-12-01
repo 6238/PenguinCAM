@@ -397,8 +397,10 @@ class TestGenericMetricMachine(unittest.TestCase):
         words = [w for line in g.splitlines() for w in _words(line)]
         feeds = {v for letter, v in words if letter == 'F'}
         self.assertIn(1500.0, feeds, sorted(feeds))      # cutting feed round-trips exactly
-        self.assertIn(1000.0, feeds, sorted(feeds))      # ramp feed too
-        xs = [v for letter, v in words if letter == 'X']
+        self.assertIn(1000.0, feeds, sorted(feeds))      # ramp feed (and approach) too
+        self.assertIn(5000.0, feeds, sorted(feeds))      # traverse_rate is honored
+        self.assertNotIn(5080.0, feeds, sorted(feeds))   # not the old hard-coded 200 IPM
+        xs =[v for letter, v in words if letter == 'X']
         # 100 mm part, outside profile with a 6 mm tool: path spans 103 mm in X.
         self.assertAlmostEqual(max(xs) - min(xs), 106.0, delta=0.2)
 
@@ -423,6 +425,68 @@ class TestGenericMetricMachine(unittest.TestCase):
         with self.assertRaises(GCodeWordError) as cm:
             flat(cfg)
         self.assertIn('G21', str(cm.exception))
+
+
+class TestNonCuttingRatesFromConfig(unittest.TestCase):
+    """traverse_rate / approach_rate come from the material preset, not hard-coded."""
+
+    @staticmethod
+    def _feeds(cfg, material):
+        doc = ezdxf.new('R2010', units=1)
+        msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (6, 0), (6, 4), (0, 4)], close=True)
+        msp.add_lwpolyline([(2, 1), (4, 1), (4, 3), (2, 3)], close=True)   # pocket
+        fd, path = tempfile.mkstemp(suffix='.dxf'); os.close(fd); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+            pp.apply_material_preset(material)
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            g = pp.generate_gcode(suggested_filename='p', timestamp=TS).gcode
+        finally:
+            os.remove(path)
+        return pp, {v for line in g.splitlines() for letter, v in _words(line) if letter == 'F'}
+
+    def _cfg(self, materials):
+        return TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'materials': materials}}})
+
+    def test_builtin_presets(self):
+        cfg = self._cfg({})
+        for material, approach in (('plywood', 50.0), ('polycarbonate', 50.0),
+                                   ('aluminum', 35.0)):
+            with self.subTest(material=material):
+                pp, feeds = self._feeds(cfg, material)
+                self.assertEqual((pp.traverse_rate, pp.approach_rate), (200.0, approach))
+                self.assertIn(approach, feeds, sorted(feeds))
+        _, feeds = self._feeds(cfg, 'aluminum')
+        self.assertNotIn(50.0, feeds, sorted(feeds))     # old hard-coded approach is gone
+
+    def test_custom_rates_reach_gcode(self):
+        cfg = self._cfg({'plywood': {'traverse_rate': 150.0, 'approach_rate': 40.0}})
+        pp, feeds = self._feeds(cfg, 'plywood')
+        self.assertEqual((pp.traverse_rate, pp.approach_rate), (150.0, 40.0))
+        self.assertIn(150.0, feeds, sorted(feeds))
+        self.assertIn(40.0, feeds, sorted(feeds))
+        self.assertNotIn(200.0, feeds, sorted(feeds))
+
+    def test_mm_internal_units_scale(self):
+        cfg = self._cfg({'plywood': {'traverse_rate': 150.0, 'approach_rate': 40.0}})
+        pp = FRCPostProcessor(6.35, 4.0, units='mm', config=cfg)
+        pp.apply_material_preset('plywood')
+        self.assertAlmostEqual(pp.traverse_rate, 150.0 * 25.4)
+        self.assertAlmostEqual(pp.approach_rate, 40.0 * 25.4)
+
+    def test_preset_missing_keys_keeps_defaults(self):
+        """A preset dict without the keys (older custom material) must not crash."""
+        pp = FRCPostProcessor(0.25, 0.157, config=self._cfg({}))
+        preset = dict(pp.config.get_material_preset('plywood'))
+        preset.pop('traverse_rate'); preset.pop('approach_rate')
+        pp.config.get_material_preset = lambda *a, **k: preset
+        pp.apply_material_preset('plywood')
+        self.assertEqual((pp.traverse_rate, pp.approach_rate), (200.0, 50.0))
 
 
 class TestUnreadableUnitsHeader(unittest.TestCase):

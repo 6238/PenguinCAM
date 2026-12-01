@@ -284,10 +284,12 @@ In PenguinCAM web interface:
 - Did you specify correct tool diameter in PenguinCAM?
 - Is your actual endmill the size you think it is?
 - Did you measure material thickness accurately?
-- Look under the part in the Parts list. PenguinCAM reads the DXF's units and converts
-  mm, cm, m, etc. to inches automatically ("Drawn in mm, converted to inches"). An amber
-  **"No units in file, assumed inches"** means the DXF didn't say. If that part was drawn
-  in mm, re-export it with units set.
+- Check the units dropdown under the part in the Parts list. By default it reads
+  **"Units in file (mm)"** (or in, cm, ...) and PenguinCAM converts that to inches
+  automatically. If the file's unit is wrong, pick the right one (**mm, cm, m, in, ft,
+  yd**) to override it for that part only. An amber **"No units in file. Select units
+  from the dropdown."** means the DXF didn't say: you have to pick a unit before you can
+  continue.
 
 ### "Holes didn't cut through"
 

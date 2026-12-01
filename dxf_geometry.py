@@ -17,6 +17,7 @@ header so a mm (or cm, m, ...) export is converted instead of being read as inch
 
 import math
 from dataclasses import dataclass
+from typing import Optional
 
 import ezdxf
 from ezdxf.math import Matrix44
@@ -67,6 +68,10 @@ METERS_PER_UNIT = {
 }
 # Post-processor unit name -> $INSUNITS code.
 TARGET_UNIT_CODES = {'inch': 1, 'mm': 4}
+# Units a user may pick to override what the file says (the wizard's per-part dropdown):
+# the same length units PenguinCAM accepts in its length fields and team config
+# (team_config._LENGTH_TO_INCH / wizard.js LENGTH_TO_INCH), as their $INSUNITS codes.
+OVERRIDE_UNIT_CODES = {'in': 1, 'ft': 2, 'yd': 10, 'mm': 4, 'cm': 5, 'm': 6}
 
 
 class DxfUnitsError(ValueError):
@@ -74,26 +79,49 @@ class DxfUnitsError(ValueError):
     because a wrong guess produces a correctly-shaped part at the wrong size."""
 
 
+def parse_units_override(value):
+    """Validate a user's units choice: a key of OVERRIDE_UNIT_CODES ('in', 'mm', 'cm',
+    ...), or None (= use the file's units).
+
+    Exactly those codes are accepted - no spellings or case variants - and None or ''
+    means "no override". Anything else raises DxfUnitsError rather than silently falling
+    back to the file, because the user asked for a specific unit and a typo must not
+    machine the part at the file's scale."""
+    if value is None:
+        return None
+    v = str(value).strip()
+    if v == '':
+        return None
+    if v in OVERRIDE_UNIT_CODES:
+        return v
+    raise DxfUnitsError(f"Unsupported units choice {value!r}: use one of "
+                        f"{', '.join(OVERRIDE_UNIT_CODES)}.")
+
+
 @dataclass
 class DxfUnits:
     """How a loaded DXF's coordinates were converted.
 
-    code: the file's $INSUNITS value (0 = unitless).
-    name: ASCII unit name ('mm', 'in', ...), or 'unitless'.
+    code: the file's $INSUNITS value (0 = unitless, -1 = unreadable but overridden).
+    name: ASCII unit name ('mm', 'in', ...), or 'unitless'. Always what the FILE says,
+          even when the user overrode it, so the UI can keep showing it.
     factor: multiplier applied to every coordinate (1.0 = untouched).
     assumed: True when the file declared no unit and we assumed the target unit.
+    override: the unit code ('in', 'mm', 'cm', ...) when the user chose the unit instead
+              of the file, else None.
     """
     code: int
     name: str
     factor: float
     assumed: bool = False
+    override: Optional[str] = None
 
     @property
     def converted(self) -> bool:
         return abs(self.factor - 1.0) > 1e-12
 
 
-def normalize_doc_units(doc, target='inch'):
+def normalize_doc_units(doc, target='inch', override=None):
     """Scale `doc`'s modelspace in place from its declared unit to `target`.
 
     `target` is the post-processor's unit ('inch' or 'mm'). A unitless file (code 0) is
@@ -101,30 +129,44 @@ def normalize_doc_units(doc, target='inch'):
     there is nothing better to go on. Afterwards the header is set to `target`, so
     normalizing the same doc twice never double-scales it.
 
-    Raises DxfUnitsError for a unit code we cannot convert.
+    `override` ('in', 'mm', ...; see parse_units_override) is the user's explicit choice of
+    the unit the file was drawn in. It replaces whatever the header says - a declared
+    unit, no unit at all, or a header that could not otherwise be read.
+
+    Raises DxfUnitsError for a unit code we cannot convert when no override is given.
     """
     if target not in TARGET_UNIT_CODES:
         raise ValueError(f"Unsupported target unit: {target!r}")
     target_code = TARGET_UNIT_CODES[target]
+    override = parse_units_override(override)
     raw = doc.header.get('$INSUNITS', 0)
     try:
         code = int(raw or 0)
     except (TypeError, ValueError):
-        # Declared but unreadable: not the same as "no unit". Treating it as unitless
-        # would silently assume inches, so refuse instead.
-        raise DxfUnitsError(
-            f"DXF has an unreadable unit setting (INSUNITS={raw!r}). Re-export the DXF "
-            f"in inches or millimeters.") from None
+        if override is None:
+            # Declared but unreadable: not the same as "no unit". Treating it as
+            # unitless would silently assume inches, so refuse instead.
+            raise DxfUnitsError(
+                f"DXF has an unreadable unit setting (INSUNITS={raw!r}). Re-export the "
+                f"DXF in inches or millimeters.") from None
+        code = -1   # unreadable, but the user said which unit it is
 
-    if code == 0:
-        return DxfUnits(code=0, name='unitless', factor=1.0, assumed=True)
-    if code not in INSUNITS_NAMES:
-        raise DxfUnitsError(
-            f"DXF declares an unsupported unit (INSUNITS={code}). Re-export the DXF in "
-            f"inches or millimeters.")
+    if override is not None:
+        name = 'unitless' if code == 0 else INSUNITS_NAMES.get(code, 'unknown')
+        src_code = OVERRIDE_UNIT_CODES[override]
+    else:
+        if code == 0:
+            return DxfUnits(code=0, name='unitless', factor=1.0, assumed=True)
+        if code not in INSUNITS_NAMES:
+            raise DxfUnitsError(
+                f"DXF declares an unsupported unit (INSUNITS={code}). Re-export the DXF "
+                f"in inches or millimeters.")
+        name = INSUNITS_NAMES[code]
+        src_code = code
 
-    factor = 1.0 if code == target_code else METERS_PER_UNIT[code] / METERS_PER_UNIT[target_code]
-    info = DxfUnits(code=code, name=INSUNITS_NAMES[code], factor=factor)
+    factor = (1.0 if src_code == target_code
+              else METERS_PER_UNIT[src_code] / METERS_PER_UNIT[target_code])
+    info = DxfUnits(code=code, name=name, factor=factor, override=override)
     if info.converted:
         matrix = Matrix44.scale(factor, factor, factor)
         for entity in doc.modelspace():
@@ -147,15 +189,16 @@ _GEOMETRY_TYPES = {'LINE', 'ARC', 'CIRCLE', 'ELLIPSE', 'SPLINE', 'LWPOLYLINE',
                    'POLYLINE', 'HATCH'}
 
 
-def read_dxf(path, target='inch'):
+def read_dxf(path, target='inch', override=None):
     """Read a DXF and convert its geometry into `target` units.
 
     The single entry point for loading a DXF whose coordinates will be used: always use
-    this instead of ezdxf.readfile() so the unit header is never skipped.
+    this instead of ezdxf.readfile() so the unit header is never skipped. `override`
+    ('in', 'mm', 'cm', ... or None) is the user's choice of drawing unit; None honors the header.
     Returns (doc, DxfUnits).
     """
     doc = ezdxf.readfile(path)
-    return doc, normalize_doc_units(doc, target)
+    return doc, normalize_doc_units(doc, target, override)
 
 
 def sample_arc(arc, distance=CHORD_TOLERANCE):

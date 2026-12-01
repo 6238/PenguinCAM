@@ -370,8 +370,8 @@
       return state.tool_diameter > 0 && (state.mode === '2.5d' || state.thickness > 0) &&
         (state.mode !== 'tubing' || state.tubeHeight > 0);
     }
-    if (name === 'parts') return state.parts.length > 0;
-    if (name === 'layout') return state.parts.length > 0 && validateLayout().msgs.length === 0;
+    if (name === 'parts') return state.parts.length > 0 && partsMissingUnits().length === 0;
+    if (name === 'layout') return stepComplete('parts') && validateLayout().msgs.length === 0;
     if (name === 'preview') return !!(state.lastResponse && !state.resultStale);
     return false;
   }
@@ -413,6 +413,14 @@
     var back = $('#btn-back'), next = $('#btn-next');
     back.hidden = free; next.hidden = free || isPreview;
     back.disabled = idx === 0;
+    // Gray Next out on the Parts step while there are no parts or any part still needs
+    // units. aria-disabled, not `disabled`: a disabled button swallows the click, and
+    // the click must still reach canLeave() so the popup explains what's missing.
+    var missingUnits = state.step === 'parts' ? partsMissingUnits() : [];
+    var noParts = state.step === 'parts' && state.parts.length === 0;
+    next.setAttribute('aria-disabled', noParts || missingUnits.length ? 'true' : 'false');
+    next.title = noParts ? 'Add at least one part before continuing.'
+      : missingUnits.length ? missingUnitsMessage(missingUnits) : '';
     $('#final-action').hidden = !(free || isPreview);
     var gen = $('#btn-generate');
     if (gen) {
@@ -484,6 +492,13 @@
     if (name === 'parts' && state.parts.length === 0) {
       alert('Add at least one part before continuing.');
       return false;
+    }
+    if (name === 'parts') {
+      var missing = partsMissingUnits();
+      if (missing.length) {
+        alert(missingUnitsMessage(missing));
+        return false;
+      }
     }
     if (name === 'layout') {
       var v = validateLayout();
@@ -639,6 +654,128 @@
     return '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '"><path d="' + d + '" fill="none" stroke="#2f81f7" stroke-width="1.5"/>' + inner + holes + '</svg>';
   }
 
+  /* ---- per-part drawing units ----
+   * p.fileUnits:   the unit the DXF declares ('mm', 'in', 'cm', ...) or 'unitless'.
+   * p.unitsChoice: 'file' (use fileUnits), a DRAWING_UNITS code, or '' (not chosen
+   *                yet - only possible for a unitless file, which must never be guessed).
+   * p.unitsPending: a re-measure for a new choice is in flight. */
+  // Every length unit PenguinCAM supports (the units LENGTH_TO_INCH accepts), metric
+  // first. Must match dxf_geometry.OVERRIDE_UNIT_CODES on the server.
+  var DRAWING_UNITS = ['mm', 'cm', 'm', 'in', 'ft', 'yd'];
+
+  function fileHasUnits(p) { return !!p.fileUnits && p.fileUnits !== 'unitless'; }
+
+  // The override sent to the server: a unit code, or '' to honor the file's header.
+  function unitsOverride(p) { return DRAWING_UNITS.indexOf(p.unitsChoice) >= 0 ? p.unitsChoice : ''; }
+
+  function unitsResolved(p) { return !!p.unitsChoice && !p.unitsPending; }
+
+  // Parts whose drawing unit is still unknown (or being re-measured); empty = all set.
+  function partsMissingUnits() { return state.parts.filter(function (p) { return !unitsResolved(p); }); }
+
+  function missingUnitsMessage(missing) {
+    if (missing.some(function (p) { return p.unitsPending; }) &&
+        missing.every(function (p) { return p.unitsChoice; })) {
+      return 'Still updating part sizes for the new units. Try again in a moment.';
+    }
+    return 'Select units for: ' + missing.map(function (p) { return p.name; }).join(', ') + '.';
+  }
+
+  function unitsNoteText(p) {
+    if (!fileHasUnits(p)) {
+      return p.unitsChoice ? 'No units in file. Using ' + p.unitsChoice + '.'
+                           : 'No units in file. Select units from the dropdown.';
+    }
+    if (p.unitsChoice === 'file') {
+      return p.fileUnits === 'in' ? '' : 'Drawn in ' + p.fileUnits + ', converted to inches';
+    }
+    if (p.unitsChoice === p.fileUnits) return '';
+    return 'File says ' + p.fileUnits + '; treating it as ' + p.unitsChoice + '.';
+  }
+
+  function buildUnitsSelect(p) {
+    var sel = document.createElement('select');
+    sel.className = 'units-select';
+    sel.setAttribute('aria-label', 'Drawing units for ' + p.name);
+    function add(value, label, disabled) {
+      var o = document.createElement('option');
+      o.value = value; o.textContent = label;
+      if (disabled) o.disabled = true;
+      sel.appendChild(o);
+    }
+    if (fileHasUnits(p)) {
+      add('file', 'Units in file (' + p.fileUnits + ')');
+    } else {
+      add('', 'Select units…', true);   // placeholder: a unitless file is never guessed
+    }
+    DRAWING_UNITS.forEach(function (u) { add(u, u); });
+    sel.value = p.unitsChoice;
+    sel.classList.toggle('needs-choice', !p.unitsChoice);
+    sel.disabled = !!p.unitsPending;
+    sel.addEventListener('change', function () { setPartUnits(p, this.value); });
+    return sel;
+  }
+
+  // The user picked a unit for one part: re-measure that file at the new scale (the
+  // server owns outline extraction, and its tolerances are length-based, so scaling the
+  // old outline client-side would not match what gets machined).
+  function setPartUnits(p, choice) {
+    var prev = p.unitsChoice;
+    if (choice === prev) return;
+    p.unitsChoice = choice;
+    p.unitsPending = true;
+    var reqId = p.unitsReq = (p.unitsReq || 0) + 1;
+    renderParts();
+    onJobChanged();
+    var fd = new FormData();
+    fd.append('file', p.file, p.name + '.dxf');
+    fd.append('units', unitsOverride(p));
+    dbg('part-units:req', { name: p.name, units: choice });
+    fetch('/part-outline', { method: 'POST', body: fd })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (p.unitsReq !== reqId || state.parts.indexOf(p) < 0) return;   // superseded or removed
+        if (!res.ok || !res.j.success) throw new Error(res.j.error || 'unknown error');
+        applyRemeasure(p, res.j);
+        p.unitsPending = false;
+        renderParts();
+        partsChanged();
+      })
+      .catch(function (e) {
+        if (p.unitsReq !== reqId || state.parts.indexOf(p) < 0) return;
+        dbg('part-units:fail', String(e));
+        p.unitsChoice = prev;
+        p.unitsPending = false;
+        renderParts();
+        onJobChanged();
+        alert('Could not change units for ' + p.name + ': ' + (e && e.message ? e.message : e));
+      });
+  }
+
+  // Swap in a part's geometry measured at a new unit. Its lower-left corner stays put,
+  // and parts that sat to its right shift by the width change, so a row of parts keeps
+  // its spacing instead of the resized part landing on top of its neighbours.
+  function applyRemeasure(p, data) {
+    var before = footprint(p);
+    p.width = data.width; p.height = data.height;
+    p.outline = data.outline; p.holes = data.holes || []; p.inner = data.inner || [];
+    var s = placedShape(p);
+    p.cx = before.minX + s.w / 2;
+    p.cy = before.minY + s.h / 2;
+    var dx = s.w - (before.maxX - before.minX);
+    if (dx && state.mode !== 'tubing') {
+      state.parts.forEach(function (q) {
+        if (q !== p && footprint(q).minX >= before.maxX - 1e-6) q.cx += dx;
+      });
+    }
+    // 2.5D derives stock thickness from the CAD layers, which scale with the unit too.
+    if (data.thickness && state.mode === '2.5d') {
+      state.thickness = data.thickness;
+      state.thickness_text = (Math.round(data.thickness * 10000) / 10000) + '"';
+      var tin = $('#f-thickness'); if (tin) tin.value = state.thickness_text;
+    }
+  }
+
   function renderParts() {
     var ul = $('#parts-list');
     ul.innerHTML = '';
@@ -646,19 +783,21 @@
       var li = document.createElement('li');
       li.className = 'part-item';
       li.innerHTML = thumbnailSVG(p) +
-        '<div class="meta"><div class="name"></div><div class="dims">' +
-        p.width.toFixed(2) + '" x ' + p.height.toFixed(2) + '"</div><div class="units" hidden></div></div>' +
+        '<div class="meta"><div class="name"></div><div class="dims"></div>' +
+        '<div class="units-row"></div><div class="units" hidden></div></div>' +
         '<button class="remove" title="Remove" aria-label="Remove">&times;</button>';
       li.querySelector('.name').textContent = p.name;
-      // Say how the file's drawing units were handled, so a wrong-size part is
-      // explainable at a glance (dims above are always inches).
-      var u = li.querySelector('.units');
-      if (p.unitsAssumed) {
-        u.hidden = false; u.classList.add('assumed');
-        u.textContent = 'No units in file, assumed inches. Check the size.';
-      } else if (p.unitsConverted && p.sourceUnits) {
+      // Dims are always inches. Until a unitless file's unit is chosen its size is
+      // unknown, so don't show a number the user might take as real.
+      li.querySelector('.dims').textContent = !p.unitsChoice ? 'Size unknown until units are selected'
+        : p.unitsPending ? 'Updating size…'
+        : p.width.toFixed(2) + '" x ' + p.height.toFixed(2) + '"';
+      li.querySelector('.units-row').appendChild(buildUnitsSelect(p));
+      var u = li.querySelector('.units'), note = unitsNoteText(p);
+      if (note) {
         u.hidden = false;
-        u.textContent = 'Drawn in ' + p.sourceUnits + ', converted to inches';
+        u.classList.toggle('assumed', !p.unitsChoice);
+        u.textContent = note;
       }
       li.querySelector('.remove').addEventListener('click', function () { removePart(p.id); });
       ul.appendChild(li);
@@ -693,9 +832,11 @@
       outline: data.outline, holes: data.holes || [], inner: data.inner || [],
       file: file,
       cx: 0, cy: 0, rotation: 0, flipped: false,
-      sourceUnits: data.source_units || null,
-      unitsConverted: !!data.units_converted,
-      unitsAssumed: !!data.units_assumed,
+      // Drawing units: a file that declares a unit defaults to it; a unitless file starts
+      // with no choice, and the wizard won't continue until the user picks one.
+      fileUnits: data.source_units || 'unitless',
+      unitsChoice: (data.source_units && data.source_units !== 'unitless') ? 'file' : '',
+      unitsPending: false,
     };
     // Initial placement: bottom edge on Y=0, stacked to the right of existing parts.
     var s = placedShape(p);
@@ -1411,8 +1552,16 @@
     // program that gets downloaded.
     var seq = ++genSeq;
     $('#preview-errors').textContent = '';
-    $('#gen-status').textContent = 'Generating…';
     $('#btn-do').disabled = true;     // enabled once THIS generation finishes
+    // Never machine a part whose drawing unit is unknown: the shape would be right and
+    // the size wrong. The step gates stop this first; this is the backstop.
+    var missing = partsMissingUnits();
+    if (missing.length) {
+      $('#gen-status').textContent = '';
+      $('#preview-errors').textContent = missingUnitsMessage(missing);
+      return;
+    }
+    $('#gen-status').textContent = 'Generating…';
 
     if (state.mode === 'tubing') { generateTube(seq); }
     else if (state.mode === '2.5d') { generateSingle(seq); }
@@ -1435,6 +1584,8 @@
   function generateFromFreeForm() {
     var errs = $('#preview-errors');
     if (!state.parts.length) { errs.textContent = 'Add at least one part first.'; return; }
+    var missing = partsMissingUnits();
+    if (missing.length) { errs.textContent = missingUnitsMessage(missing); return; }
     var v = validateLayout();
     if (v.msgs.length) { errs.textContent = 'Fix the layout first:\n' + v.msgs.join('\n'); return; }
     state.saveAction = preferredAction();
@@ -1462,9 +1613,13 @@
     if (!p) { $('#preview-errors').textContent = 'Add a tube face first.'; $('#gen-status').textContent = ''; return Promise.resolve(); }
     var fd = new FormData();
     fd.append('file', p.file, p.name + '.dxf');
+    fd.append('units', unitsOverride(p));
     // A second face (optional) machines a distinct pattern on the opposite side; with
     // only one face, the server mirrors it onto the other side.
-    if (state.parts[1]) fd.append('file_face2', state.parts[1].file, state.parts[1].name + '.dxf');
+    if (state.parts[1]) {
+      fd.append('file_face2', state.parts[1].file, state.parts[1].name + '.dxf');
+      fd.append('units_face2', unitsOverride(state.parts[1]));
+    }
     fd.append('material', 'aluminum_tube');
     if (state.machine_id) fd.append('machine_id', state.machine_id);
     fd.append('tool_diameter', state.tool_diameter);
@@ -1515,6 +1670,7 @@
         file_index: i, name: p.name,
         place_x: pl.x - bb.minX, place_y: pl.y - bb.minY,
         rotation: p.rotation, mirror: !!p.flipped,
+        units: unitsOverride(p) || null,   // null = honor the file's own unit
       });
       fd.append('file_' + i, p.file, p.name + '.dxf');
     });
@@ -1544,6 +1700,7 @@
     fd.append('origin_corner', 'bottom-left');
     fd.append('rotation', Math.round(p.rotation) % 360);
     fd.append('mirror', '0');  // 2.5D never mirrors (flip disabled in this mode)
+    fd.append('units', unitsOverride(p));
     fd.append('tab_spacing', state.tab_spacing);
     fd.append('timestamp', timestamp());
     fd.append('suggested_filename', p.name);

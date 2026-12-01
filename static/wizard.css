@@ -210,7 +210,8 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
   font: inherit;
   cursor: pointer;
 }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn:disabled,
+.btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn.small { padding: 4px 8px; font-size: 12px; }
 
@@ -249,7 +250,10 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 .part-item .meta { flex: 1; min-width: 0; }
 .part-item .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .part-item .dims { color: var(--muted); font-size: 12px; }
-/* Drawing-unit note: converted (informational) or assumed (amber - worth a look). */
+/* Per-part drawing-unit picker + note. Amber = unitless file still needs a choice. */
+.part-item .units-row { margin-top: 4px; }
+.part-item .units-select { font-size: 12px; padding: 2px 4px; max-width: 100%; }
+.part-item .units-select.needs-choice { border-color: #d29922; outline: 1px solid #d29922; }
 .part-item .units { font-size: 11px; color: var(--muted); }
 .part-item .units.assumed { color: #d29922; }
 #btn-generate { margin-bottom: 8px; }

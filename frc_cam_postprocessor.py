@@ -317,6 +317,12 @@ class FRCPostProcessor:
             self.plunge_rate = preset['plunge_rate']
             self.ramp_start_clearance = preset['ramp_start_clearance']
 
+        # Non-cutting rates. A custom material written before these keys existed
+        # keeps the built-in defaults (200 / 50 IPM) instead of failing.
+        rate_scale = 25.4 if self.units == 'mm' else 1.0
+        self.traverse_rate = float(preset.get('traverse_rate', 200.0)) * rate_scale
+        self.approach_rate = float(preset.get('approach_rate', 50.0)) * rate_scale
+
         self.spindle_speed = preset['spindle_speed']
         self.ramp_angle = preset['ramp_angle']
         self.stepover_percentage = preset['stepover_percentage']
@@ -506,13 +512,19 @@ class FRCPostProcessor:
         else:
             return int_part + frac_value
 
-    def load_dxf(self, filename: str):
-        """Load DXF file and extract geometry, organized by layer if multi-layer DXF"""
+    def load_dxf(self, filename: str, units_override=None):
+        """Load DXF file and extract geometry, organized by layer if multi-layer DXF.
+
+        `units_override` ('in', 'mm', 'cm', ... or None) is the user's choice of the unit the file was
+        drawn in; None honors the file's $INSUNITS header."""
         print(f"Loading {filename}...")
         # read_dxf honors the file's $INSUNITS header: a mm (or cm, m, ...) export is
         # scaled into this post-processor's units here, before any coordinate is read.
-        doc, self.source_units = read_dxf(filename, self.units)
-        if self.source_units.converted:
+        doc, self.source_units = read_dxf(filename, self.units, units_override)
+        if self.source_units.override:
+            print(f"DXF units set by user: {self.source_units.override} "
+                  f"(file says {self.source_units.name}; x{self.source_units.factor:.6g})")
+        elif self.source_units.converted:
             print(f"Converted DXF from {self.source_units.name} to {self.units} "
                   f"(x{self.source_units.factor:.6g})")
         elif self.source_units.assumed:
