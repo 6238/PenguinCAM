@@ -25,8 +25,8 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 # Local modules
-from dxf_geometry import entities_to_closed_paths, polygon_from_path, sample_spline
-from gcode_hygiene import finalize_gcode
+from dxf_geometry import entities_to_closed_paths, polygon_from_path, read_dxf, sample_spline
+from gcode_hygiene import finalize_gcode, ControllerGcodeError
 from team_config import TeamConfig
 
 
@@ -143,6 +143,19 @@ def sanitize_filename_base(name: str, fallback: str = "output") -> str:
     return cleaned if cleaned else fallback
 
 
+def comment_safe(text) -> str:
+    """Make user text (machine/controller/part names) safe inside a ( ) G-code comment.
+
+    A nested paren ends the comment early and square brackets are forbidden in comments
+    (CLAUDE.md G-code rules), so "Omio X8 (2200)" becomes "Omio X8, 2200" - the same
+    flattening the runtime scrubber applies. (This used to swap parens for brackets,
+    which strict mode rejects and the scrubber then silently stripped.)
+    """
+    s = re.sub(r'\s*\(\s*', ', ', str(text))
+    s = s.replace(')', '').replace('[', '').replace(']', '')
+    return re.sub(r'\s{2,}', ' ', s).strip(' ,')
+
+
 def build_output_filename(suggested_filename: str, timestamp: str, fallback: str = "output") -> str:
     """Build the '<name>_<timestamp>.nc' output filename, sanitizing the (possibly CAD- or
     user-supplied) name so it is safe to write to disk and serve. Single chokepoint shared
@@ -174,6 +187,9 @@ class FRCPostProcessor:
         self.tool_diameter = tool_diameter
         self.tool_radius = tool_diameter / 2
         self.units = units
+        # How load_dxf converted the file's drawing units (dxf_geometry.DxfUnits); None
+        # until a DXF is loaded.
+        self.source_units = None
 
         # Corner slowdown for contour-parallel pocket clearing. At a sharp interior corner the
         # cutter wraps around two edges at once, so its engagement (and cutting force) spikes
@@ -258,6 +274,10 @@ class FRCPostProcessor:
         self.machine_name = config.machine_name  # Machine name
         self.machine_controller = config.machine_controller  # Controller type
         self.machine_coolant = config.machine_coolant  # Coolant type
+        # Controller G-code dialect (modal setup lines, spindle/dwell/coolant/pause/end
+        # words). The "default" profile reproduces the historical output exactly;
+        # see TeamConfig.gcode_dialect and CONTROLLER_PROFILES in team_config.py.
+        self.gcode_dialect = config.gcode_dialect
 
         # Helix entry radius multiplier (applied to tool diameter)
         # Overridden by material presets
@@ -296,6 +316,12 @@ class FRCPostProcessor:
             self.ramp_feed_rate = preset['ramp_feed_rate']
             self.plunge_rate = preset['plunge_rate']
             self.ramp_start_clearance = preset['ramp_start_clearance']
+
+        # Non-cutting rates. A custom material written before these keys existed
+        # keeps the built-in defaults (200 / 50 IPM) instead of failing.
+        rate_scale = 25.4 if self.units == 'mm' else 1.0
+        self.traverse_rate = float(preset.get('traverse_rate', 200.0)) * rate_scale
+        self.approach_rate = float(preset.get('approach_rate', 50.0)) * rate_scale
 
         self.spindle_speed = preset['spindle_speed']
         self.ramp_angle = preset['ramp_angle']
@@ -438,21 +464,29 @@ class FRCPostProcessor:
         if coolant_off:
             gcode.append(coolant_off)
         gcode.append('M5  ; Spindle off')
-        gcode.append('G4 P5.0  ; 5 second dwell')
+        dwell = self._dwell_gcode(5.0, '5 second dwell')
+        if dwell:
+            gcode.append(dwell)
         gcode.append('')
         gcode.append('( *** OPERATOR ACTION REQUIRED *** )')
         for instruction in instructions:
             gcode.append(f'( {instruction} )')
         gcode.append('( Press CYCLE START to continue )')
-        gcode.append('M0  ; Program pause')
+        if not self.gcode_dialect.get('dwell', True) and self.gcode_dialect.get('program_pause'):
+            # No G4 on this controller: the restart below gates on a second START,
+            # pressed once the spindle has spun up.
+            gcode.append('( No G4 dwell on this controller - press START again after resume once the spindle is at speed )')
+        gcode.append(self._program_pause_gcode())
         gcode.append('')
         gcode.append('( === RESTART AFTER PAUSE === )')
         gcode.append('G90  ; Ensure absolute positioning mode')
-        gcode.append(f'S{self.spindle_speed} M3  ; Spindle on')
+        gcode.append(self._spindle_on_word() + '  ; Spindle on')
         coolant_on = self._coolant_on_gcode()
         if coolant_on:
             gcode.append(coolant_on)
-        gcode.append('G4 P3.0  ; 3 second spindle spin-up')
+        wait = self._spindle_wait_gcode(3.0, '3 second spindle spin-up')
+        if wait:
+            gcode.append(wait)
         gcode.append('')
         # Tool resumes at safe height after the pause; the next feature must rapid down to
         # the clearance plane before its slow plunge feed (see _approach_ramp_start).
@@ -478,10 +512,23 @@ class FRCPostProcessor:
         else:
             return int_part + frac_value
 
-    def load_dxf(self, filename: str):
-        """Load DXF file and extract geometry, organized by layer if multi-layer DXF"""
+    def load_dxf(self, filename: str, units_override=None):
+        """Load DXF file and extract geometry, organized by layer if multi-layer DXF.
+
+        `units_override` ('in', 'mm', 'cm', ... or None) is the user's choice of the unit the file was
+        drawn in; None honors the file's $INSUNITS header."""
         print(f"Loading {filename}...")
-        doc = ezdxf.readfile(filename)
+        # read_dxf honors the file's $INSUNITS header: a mm (or cm, m, ...) export is
+        # scaled into this post-processor's units here, before any coordinate is read.
+        doc, self.source_units = read_dxf(filename, self.units, units_override)
+        if self.source_units.override:
+            print(f"DXF units set by user: {self.source_units.override} "
+                  f"(file says {self.source_units.name}; x{self.source_units.factor:.6g})")
+        elif self.source_units.converted:
+            print(f"Converted DXF from {self.source_units.name} to {self.units} "
+                  f"(x{self.source_units.factor:.6g})")
+        elif self.source_units.assumed:
+            print(f"DXF declares no units; assuming {self.units}")
         msp = doc.modelspace()
 
         # Check for multi-layer structure
@@ -1590,7 +1637,10 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -1667,6 +1717,15 @@ class FRCPostProcessor:
     # ONLY when a coolant type is configured - so the default output runs on GRBL, Easel,
     # WinCNC, Mach, etc.
 
+    def _output_units(self):
+        """'mm' when the machine's dialect asks for metric output (output_units: mm) and
+        this program is built in inches - finalize_gcode then converts it to G21 at the
+        exit. None otherwise (the program is emitted exactly as generated). A post-
+        processor already running in mm (CLI --units mm) emits G21 natively."""
+        if self.units == 'inch' and self.gcode_dialect.get('output_units') == 'mm':
+            return 'mm'
+        return None
+
     def _modal_setup_gcode(self):
         """The modal state every program opens with, one code per line.
 
@@ -1685,15 +1744,13 @@ class FRCPostProcessor:
 
         Do NOT generalize this to "one G-word per line" - see _park_gcode, where G53 is
         non-modal and MUST share its block with the motion it applies to.
+
+        The lines themselves come from the controller G-code dialect
+        (self.gcode_dialect['modal_setup']); the default profile is exactly the six
+        lines above, and controllers with a smaller word set (e.g. Omio EPL-4F) get a
+        shorter list via their profile or a machine.gcode.modal_setup override.
         """
-        return [
-            'G17  ; XY plane',
-            'G94  ; Feed per minute',
-            'G91.1  ; Arc centers incremental, IJK relative to start point',
-            'G40  ; Cutter comp cancel',
-            'G49  ; Tool length comp cancel',
-            'G90  ; Absolute positioning',
-        ]
+        return list(self.gcode_dialect.get('modal_setup') or [])
 
     def _safe_z(self) -> float:
         """Work-coordinate (G54) safe retract height above Z=0 (sacrifice board). Uses the
@@ -1702,23 +1759,81 @@ class FRCPostProcessor:
         floor = self.retract_height  # material_thickness + clearance (or max_depth + clearance in 2.5D)
         return max(floor, self.safe_clearance_height or 0.0)
 
+    def _spindle_on_word(self) -> str:
+        """Spindle-start word(s) from the controller dialect, with {rpm} substituted.
+        Default 'S{rpm} M3'; controllers without an S word (e.g. Omio EPL-4F) use 'M3'
+        and take the speed at the controller."""
+        return str(self.gcode_dialect['spindle_on']).replace('{rpm}', str(self.spindle_speed))
+
+    def _dwell_gcode(self, seconds, comment: str = None):
+        """G4 dwell line, or None when the dialect disables dwells (dwell: false).
+        Controllers without G4 (e.g. Omio EPL-4F) get no G4 from this helper; use
+        _spindle_wait_gcode for waits that can fall back to a pause gate."""
+        if not self.gcode_dialect.get('dwell', True):
+            return None
+        line = f'G4 P{seconds}'
+        return f'{line}  ; {comment}' if comment else line
+
+    def _spindle_wait_gcode(self, seconds, comment: str = None):
+        """The wait line emitted right after a spindle-on. With dwells enabled this is
+        the usual G4 line. On a controller without G4 (dwell: false) that DOES have a
+        pause code, emit the pause code as a spin-up gate instead - the operator presses
+        START once the spindle is at speed. With neither, return None (no wait is
+        possible; do not raise)."""
+        if self.gcode_dialect.get('dwell', True):
+            return self._dwell_gcode(seconds, comment)
+        pause = self.gcode_dialect.get('program_pause')
+        if pause:
+            return f'{pause}  ; Wait for spindle to reach speed, then press START'
+        return None
+
+    def _program_pause_gcode(self) -> str:
+        """Program-pause line from the dialect. A controller with no pause code
+        (program_pause: null in machine.gcode) cannot stop for the operator, so a
+        program that NEEDS a pause must fail loudly instead of running unattended."""
+        code = self.gcode_dialect.get('program_pause')
+        if not code:
+            raise ControllerGcodeError(
+                f"Controller '{self.machine_controller}' has no program-pause code configured "
+                "(machine.gcode.program_pause). Disable the pause option, or set program_pause "
+                '(e.g. "M0") if your controller supports it.'
+            )
+        return f'{code}  ; Program pause'
+
+    def _program_end_gcode(self, comment: str = None):
+        """Program-end line from the dialect, or None when disabled (program_end: null,
+        e.g. Omio EPL-4F). Callers skip the line when None is returned."""
+        code = self.gcode_dialect.get('program_end')
+        if not code:
+            return None
+        return f'{code}  ; {comment}' if comment else code
+
     def _coolant_on_gcode(self):
-        """Coolant-start line for the configured coolant type, or None if no coolant is set.
-        Air/Mist -> M7 (mist output, e.g. air blast), Flood -> M8."""
+        """Coolant-start line for the configured coolant type, or None if no coolant is
+        set or the dialect has no code for it. Air/Mist -> coolant_mist (M7), Flood ->
+        coolant_flood (M8)."""
         coolant = (self.machine_coolant or '').strip().lower()
-        code = 'M7' if coolant in ('air', 'mist') else ('M8' if coolant == 'flood' else None)
+        if coolant in ('air', 'mist'):
+            code = self.gcode_dialect.get('coolant_mist')
+        elif coolant == 'flood':
+            code = self.gcode_dialect.get('coolant_flood')
+        else:
+            code = None
         return f'{code}  ; Coolant on ({self.machine_coolant})' if code else None
 
     def _coolant_off_gcode(self):
-        """Coolant-stop line (M9), or None if no coolant is configured."""
+        """Coolant-stop line (coolant_off, M9 by default), or None if no coolant is
+        configured or the dialect disables it."""
         coolant = (self.machine_coolant or '').strip().lower()
-        return 'M9  ; Coolant off' if coolant in ('air', 'mist', 'flood') else None
+        code = self.gcode_dialect.get('coolant_off') if coolant in ('air', 'mist', 'flood') else None
+        return f'{code}  ; Coolant off' if code else None
 
     def _park_gcode(self, comment: str = 'Park'):
         """G53 machine-coordinate park (raise Z, then move the gantry to the fixed park
-        spot) - ONLY when park_position is configured. Returns [] otherwise, keeping the
+        spot) - ONLY when park_position is configured AND the controller dialect allows
+        G53 (g53_park, false for e.g. Omio EPL-4F). Returns [] otherwise, keeping the
         program G54-only and portable. Callers should already be at a safe work Z."""
-        if not self.park_position:
+        if not self.park_position or not self.gcode_dialect.get('g53_park', True):
             return []
         px, py, pz = self.park_position
         return [
@@ -1800,8 +1915,8 @@ class FRCPostProcessor:
         gcode.append("")
 
         # Machine info (sanitize to avoid nested parentheses in G-code comments)
-        machine_name = self.machine_name.replace('(', '[').replace(')', ']')
-        controller = self.machine_controller.replace('(', '[').replace(')', ']')
+        machine_name = comment_safe(self.machine_name)
+        controller = comment_safe(self.machine_controller)
 
         gcode.append(f"(Machine: {machine_name})")
         gcode.append(f"(Controller: {controller})")
@@ -1815,7 +1930,9 @@ class FRCPostProcessor:
         if not is_multilayer:
             gcode.append("(Coordinate system: G54)")
             gcode.append("(Plane: G17 - XY)")
-            gcode.append("(Arc centers: Incremental - G91.1)")
+            if any(line.lstrip().upper().startswith('G91.1')
+                   for line in self.gcode_dialect.get('modal_setup') or []):
+                gcode.append("(Arc centers: Incremental - G91.1)")
 
         gcode.append("")
 
@@ -1889,11 +2006,13 @@ class FRCPostProcessor:
         gcode.append("")
 
         # Spindle on
-        gcode.append(f"S{self.spindle_speed} M3  ; Spindle on" + ("" if is_multilayer else f" at {self.spindle_speed} RPM"))
+        gcode.append(self._spindle_on_word() + "  ; Spindle on" + ("" if is_multilayer else f" at {self.spindle_speed} RPM"))
         coolant_on = self._coolant_on_gcode()
         if coolant_on:
             gcode.append(coolant_on)
-        gcode.append("G4 P2  ; Wait" + (" for spindle" if is_multilayer else " 2 seconds for spindle to reach speed"))
+        wait = self._spindle_wait_gcode(2, "Wait" + (" for spindle" if is_multilayer else " 2 seconds for spindle to reach speed"))
+        if wait:
+            gcode.append(wait)
         gcode.append("")
 
         # Set work coordinate system
@@ -1923,7 +2042,9 @@ class FRCPostProcessor:
             gcode.append(coolant_off)
         gcode.append("M5  ; Spindle off")
         gcode.extend(self._park_gcode('Park for part access'))  # G53 park only if configured
-        gcode.append("M30  ; Program end")
+        program_end = self._program_end_gcode('Program end')
+        if program_end:
+            gcode.append(program_end)
         gcode.append("")
         return gcode
 
@@ -2669,7 +2790,10 @@ class FRCPostProcessor:
 
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=warnings + self.warnings,
             stats={
@@ -2721,6 +2845,31 @@ class FRCPostProcessor:
 
         return num_passes, depth_per_pass
 
+    def _expanded_peck_drill_gcode(self, final_depth: float, retract_plane: float, peck_depth: float) -> List[str]:
+        """Peck-drill expansion for controllers without canned cycles (canned_drill_cycles:
+        false, e.g. Omio EPL-4F, which has no G80 and whose G83 uses I for peck depth).
+
+        Reproduces G83 semantics with only G0/G1: starting from the R plane, each peck
+        feeds (G1, plunge rate) down by peck_depth - the last peck goes to final_depth -
+        then retracts (G0) to the R plane for chip clearing and rapids back down to just
+        above the previous peck bottom before the next feed. Ends at the R plane, exactly
+        where the tool sits after a G83/G80 canned cycle. Assumes the tool is already at
+        X/Y hole center and Z = retract_plane."""
+        lines = []
+        total = retract_plane - final_depth  # R plane down to final depth, positive
+        peck = max(peck_depth, 1e-6)
+        num_pecks = max(1, int(math.ceil(total / peck - 1e-9)))
+        depth = 0.0  # distance below the R plane cut so far
+        for i in range(1, num_pecks + 1):
+            depth = min(depth + peck, total)
+            lines.append(f"G1 Z{retract_plane - depth:.4f} F{self.plunge_rate}  ; Peck {i} of {num_pecks}, feed down")
+            lines.append(f"G0 Z{retract_plane:.4f}  ; Retract to R plane, clear chips")
+            if i < num_pecks:
+                # Just above the bottom just cut, never below it.
+                approach_z = min(retract_plane - depth + 0.01, retract_plane)
+                lines.append(f"G0 Z{approach_z:.4f}  ; Rapid to just above previous peck bottom")
+        return lines
+
     def _generate_peck_drill_and_spiral_gcode(self, cx: float, cy: float, diameter: float, final_toolpath_radius: float) -> List[str]:
         """
         Generate G-code for small holes using G83 peck drilling + spiral clearing.
@@ -2755,21 +2904,32 @@ class FRCPostProcessor:
         gcode.append(f"G0 X{cx:.4f} Y{cy:.4f}  ; Rapid to hole center")
         gcode.append(f"G0 Z{retract_plane:.4f}  ; Move to retract plane")
 
-        # G83 peck drilling cycle
-        # Format: G83 X__ Y__ Z__ R__ Q__ F__
-        # Z = final depth (negative), R = retract plane, Q = peck depth, F = plunge rate
-        gcode.append(f"G83 X{cx:.4f} Y{cy:.4f} Z{final_depth:.4f} R{retract_plane:.4f} Q{peck_depth:.4f} F{self.plunge_rate}  ; Peck drill to full depth")
-        gcode.append("G80  ; Cancel canned cycle")
+        canned = self.gcode_dialect.get('canned_drill_cycles', True)
+        if canned:
+            # G83 peck drilling cycle
+            # Format: G83 X__ Y__ Z__ R__ Q__ F__
+            # Z = final depth (negative), R = retract plane, Q = peck depth, F = plunge rate
+            gcode.append(f"G83 X{cx:.4f} Y{cy:.4f} Z{final_depth:.4f} R{retract_plane:.4f} Q{peck_depth:.4f} F{self.plunge_rate}  ; Peck drill to full depth")
+            gcode.append("G80  ; Cancel canned cycle")
+        else:
+            # No canned cycles on this controller (e.g. Omio EPL-4F: no G80, and its G83
+            # takes the peck depth in I, not Q). Expand the same peck sequence into
+            # plain G0/G1 moves, ending at the R plane exactly where G83/G80 leaves the
+            # tool, so the following spiral/retract code is unchanged.
+            gcode.extend(self._expanded_peck_drill_gcode(final_depth, retract_plane, peck_depth))
 
         if pure_drill:
             gcode.append(f"G0 Z{self.retract_height:.4f}  ; Retract")
             return gcode
 
-        # Now at bottom of hole, do spiral clearing pass to open to final diameter
-        # Start from center and spiral outward
+        # Both drilling paths end at the R plane (G83/G80 returns there, and the expanded
+        # loop retracts there too); feed back down the already-drilled bore so the spiral
+        # clearing below starts at full depth instead of cutting in air at the R plane.
+        gcode.append(f"G1 Z{final_depth:.4f} F{self.plunge_rate}  ; Return to full depth for spiral clearing")
+
+        # At hole center at full depth, spiral outward to open to the final diameter
         stepover = self.tool_diameter * self.stepover_percentage
 
-        # We're already at center at full depth, so start spiraling immediately
         gcode.append(f"(Spiral clear from center to r={final_toolpath_radius:.4f}\")")
 
         # Calculate spiral parameters for clearing from center to final radius
@@ -4806,11 +4966,13 @@ class FRCPostProcessor:
         gcode.append('G20  ; Inches')
         gcode.append('')
         gcode.append('( Spindle )')
-        gcode.append(f'S{self.spindle_speed} M3')
+        gcode.append(self._spindle_on_word())
         tube_coolant_on = self._coolant_on_gcode()
         if tube_coolant_on:
             gcode.append(tube_coolant_on)
-        gcode.append('G4 P3.0')
+        wait = self._spindle_wait_gcode(3.0)
+        if wait:
+            gcode.append(wait)
         gcode.append('')
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
@@ -4870,7 +5032,9 @@ class FRCPostProcessor:
         if wcs_reset:
             gcode.append(wcs_reset)
         gcode.extend(self._park_gcode('Park for part access'))  # G53 park only if configured
-        gcode.append('M30')
+        program_end = self._program_end_gcode()
+        if program_end:
+            gcode.append(program_end)
 
         # Estimate cycle time
         time_estimate = self._estimate_cycle_time(gcode)
@@ -4881,7 +5045,10 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=[],
             stats={
@@ -5006,11 +5173,13 @@ class FRCPostProcessor:
         gcode.append('G20  ; Inches')
         gcode.append('')
         gcode.append('( Spindle )')
-        gcode.append(f'S{self.spindle_speed} M3')
+        gcode.append(self._spindle_on_word())
         pattern_coolant_on = self._coolant_on_gcode()
         if pattern_coolant_on:
             gcode.append(pattern_coolant_on)
-        gcode.append('G4 P3.0')
+        wait = self._spindle_wait_gcode(3.0)
+        if wait:
+            gcode.append(wait)
         gcode.append('')
         gcode.append(self._tube_wcs_activate_gcode())
         gcode.append('')
@@ -5157,7 +5326,9 @@ class FRCPostProcessor:
         if wcs_reset:
             gcode.append(wcs_reset)
         gcode.extend(self._park_gcode('Park for part access'))  # G53 park only if configured
-        gcode.append('M30')
+        program_end = self._program_end_gcode()
+        if program_end:
+            gcode.append(program_end)
 
         # Estimate cycle time
         time_estimate = self._estimate_cycle_time(gcode)
@@ -5203,7 +5374,10 @@ class FRCPostProcessor:
         # Return result
         return PostProcessorResult(
             success=True,
-            gcode=finalize_gcode(gcode),
+            gcode=finalize_gcode(gcode,
+                                 allowed_words=self.gcode_dialect.get('allowed_words'),
+                                 controller_name=self.machine_controller,
+                                 output_units=self._output_units()),
             filename=filename,
             warnings=[],
             stats={
@@ -5401,12 +5575,12 @@ class FRCPostProcessor:
             else:
                 y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube (tube sits on sacrifice board at Z=0)
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 1: before flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}" Phase 1: before flip )')
         else:
             # Phase 2: Cut at tube_length + tool radius compensation (no facing offset)
             y_cut = tube_length + self.tool_radius
             z_start = tube_height  # Top of tube
-            gcode.append(f'( Cut to length at Y={y_cut:.4f}" [Phase 2: after flip] )')
+            gcode.append(f'( Cut to length at Y={y_cut:.4f}" Phase 2: after flip )')
 
         # For cut to length, the tool's -Y edge defines the kept part boundary
         # (opposite of tube facing where +Y edge defines the face)
@@ -5712,7 +5886,7 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
         py = pj.get('place_y', 0.0)
         rot = pj.get('rotation', 0)
         # Sanitize the name for a comment (no nested parens, ASCII only).
-        safe_name = str(name).replace('(', '[').replace(')', ']')
+        safe_name = comment_safe(name)
         return f"(--- PART {i}: {safe_name} @ X{px:.4f} Y{py:.4f} ROT {rot:g} deg ---)"
 
     def _emit_phase(section_title, phase_key):
@@ -5763,7 +5937,10 @@ def assemble_job_gcode(part_jobs, header_pp, timestamp=None, suggested_filename=
 
     return PostProcessorResult(
         success=True,
-        gcode=finalize_gcode(gcode),
+        gcode=finalize_gcode(gcode,
+                             allowed_words=header_pp.gcode_dialect.get('allowed_words'),
+                             controller_name=header_pp.machine_controller,
+                             output_units=header_pp._output_units()),
         filename=filename,
         stats={
             'num_parts': len(part_jobs),

@@ -27,6 +27,7 @@ import threading
 from datetime import datetime
 import ezdxf
 from shapely.ops import unary_union
+from dxf_geometry import DxfUnitsError, parse_units_override, read_dxf
 import logging
 import metrics
 import feeds_speeds
@@ -73,6 +74,7 @@ from frc_cam_postprocessor import (
 # Import team config management
 from team_config import TeamConfig, DEFAULT_TOOL_DIAMETER_IN
 from config_validation import validate_and_sanitize_config, ConfigValidationError
+from gcode_hygiene import ControllerGcodeError
 
 # ============================================================================
 # File Token Manager - Secure file access with random tokens
@@ -217,8 +219,18 @@ if secret_key:
     app.secret_key = secret_key
     log("✅ Using persistent FLASK_SECRET_KEY from environment")
 elif not app.secret_key:
-    app.secret_key = secrets.token_hex(32)
-    log("⚠️  WARNING: Using random secret key. Sessions will not persist across restarts.")
+    # No configured key: generate one, but share it through the environment. The dev
+    # server's auto-reloader re-runs this module in a fresh child process on every .py
+    # change, and each child inherits the environment of the process that spawned it -
+    # so all reloads reuse the first key. A fresh random key per reload invalidated
+    # every open browser session, and the next compute call (e.g. changing a part's
+    # units after going back from Preview) failed with "Session verification
+    # required". A separate variable, not FLASK_SECRET_KEY, so the embed-cookie
+    # auto-detection below still treats this as local dev.
+    app.secret_key = os.environ.get('PENGUINCAM_DEV_SECRET_KEY') or secrets.token_hex(32)
+    os.environ['PENGUINCAM_DEV_SECRET_KEY'] = app.secret_key
+    log("⚠️  WARNING: Using random secret key. Sessions will not persist across a full "
+        "server stop/start (auto-reloads keep them). Set FLASK_SECRET_KEY in production.")
 
 # Embedded Onshape panel runs in an iframe, a third-party context. For the session
 # cookie (and thus OAuth/login) to be sent there, it MUST be SameSite=None; Secure
@@ -628,14 +640,15 @@ def _require_app_session():
     return jsonify({'error': 'Session verification required.', 'need_verification': True}), 401
 
 
-def _compute_dxf_outline(path):
+def _compute_dxf_outline(path, units_override=None):
     """Load a DXF and return its perimeter outline + dims + holes for the wizard layout
     canvas/thumbnail. Coordinates normalized so the bounding-box minimum is (0,0).
+    `units_override` ('in', 'mm', 'cm', ... or None) is the user's choice of drawing unit.
     Returns a dict (width, height, outline, holes) or None if there is no geometry."""
     team_config = _active_team_config()
     pp = FRCPostProcessor(material_thickness=0.25, tool_diameter=0.125,
                           units='inch', config=team_config)
-    pp.load_dxf(path)
+    pp.load_dxf(path, units_override)
     pp.transform_coordinates('bottom-left', 0, enforce_bounds=False)
     pp.identify_perimeter_and_pockets()
     pp.classify_holes()
@@ -706,8 +719,15 @@ def _compute_dxf_outline(path):
             if len(pocket) >= 3:
                 inner.append([[round(x - minx, 4), round(y - miny, 4)]
                               for (x, y) in pocket])
+    # Tell the wizard what unit the file was drawn in, so the parts list can offer
+    # "Units in file (mm)" - or, for a unitless file, make the user pick one.
+    su = pp.source_units
     return {'width': round(width, 4), 'height': round(height, 4),
-            'outline': outline, 'holes': holes, 'inner': inner}
+            'outline': outline, 'holes': holes, 'inner': inner,
+            'source_units': su.name if su else 'unitless',
+            'units_converted': bool(su and su.converted),
+            'units_assumed': bool(su is None or su.assumed),
+            'units_override': su.override if su else None}
 
 
 @app.route('/session/verify', methods=['POST'])
@@ -911,7 +931,7 @@ def onshape_panel():
     """Canonical wizard panel route."""
     return _serve_onshape_panel()
 
-def _detect_tube_dims(dxf_path, rotation):
+def _detect_tube_dims(dxf_path, rotation, units_override=None):
     """Detect a tube face's width x length from a DXF's geometry bounds.
 
     Returns (tube_width, tube_length) in inches, or (None, None) if bounds could
@@ -919,7 +939,8 @@ def _detect_tube_dims(dxf_path, rotation):
     is placed in the jig.
     """
     try:
-        doc = ezdxf.readfile(dxf_path)
+        # Honor $INSUNITS (mm export -> inches), or the user's units choice.
+        doc, _units = read_dxf(dxf_path, 'inch', units_override)
         msp = doc.modelspace()
         all_x, all_y = [], []
         for entity in msp:
@@ -980,6 +1001,9 @@ def process_file():
         rotation = int(request.form.get('rotation', 0))
         mirror = request.form.get('mirror', '0') == '1'  # "flip over" (horizontal mirror)
         suggested_filename = request.form.get('suggested_filename', '')
+        # Per-file drawing unit chosen in the wizard ('in', 'mm', 'cm', ...); empty = use the file's.
+        units_override = parse_units_override(request.form.get('units'))
+        units_override_face2 = parse_units_override(request.form.get('units_face2'))
 
         # Get timestamp from client (in user's local timezone)
         timestamp_str = request.form.get('timestamp', '')
@@ -1004,7 +1028,7 @@ def process_file():
         tube_width = None
         tube_length = None
         if is_aluminum_tube:
-            tube_width, tube_length = _detect_tube_dims(input_path, rotation)
+            tube_width, tube_length = _detect_tube_dims(input_path, rotation, units_override)
             if tube_width is not None:
                 log(f"📏 Detected tube dimensions (after {rotation}° rotation): {tube_width:.3f}\" x {tube_length:.3f}\"")
 
@@ -1033,7 +1057,7 @@ def process_file():
                 # face 2 (if provided) carries a distinct pattern for the opposite side.
                 user_name = session.get('user_name')
 
-                def _prepare_tube_face(dxf_path):
+                def _prepare_tube_face(dxf_path, face_units):
                     face_pp = FRCPostProcessor(
                         material_thickness=thickness,
                         tool_diameter=tool_diameter,
@@ -1044,13 +1068,13 @@ def process_file():
                     face_pp.apply_material_preset(material, machine_id)
                     if user_name:
                         face_pp.user_name = user_name
-                    face_pp.load_dxf(dxf_path)
+                    face_pp.load_dxf(dxf_path, face_units)
                     face_pp.transform_coordinates('bottom-left', rotation)  # Tube jig is always bottom-left
                     face_pp.identify_perimeter_and_pockets()  # Must come BEFORE classify_holes to remove perimeter circles
                     face_pp.classify_holes()
                     return face_pp
 
-                pp = _prepare_tube_face(input_path)
+                pp = _prepare_tube_face(input_path, units_override)
 
                 # Optional distinct second face. When absent, face 1 is mirrored onto the
                 # opposite side (one-face mode).
@@ -1061,10 +1085,10 @@ def process_file():
                         return jsonify({'error': 'Second face must be a DXF file'}), 400
                     face2_path = os.path.join(UPLOAD_FOLDER, 'input_face2.dxf')
                     face2.save(face2_path)
-                    second_face_pp = _prepare_tube_face(face2_path)
+                    second_face_pp = _prepare_tube_face(face2_path, units_override_face2)
                     # Both faces are opposite walls of the same tube, so their widths
                     # should match; warn (don't fail) if they differ noticeably.
-                    f2_width, _ = _detect_tube_dims(face2_path, rotation)
+                    f2_width, _ = _detect_tube_dims(face2_path, rotation, units_override_face2)
                     if tube_width and f2_width and abs(f2_width - tube_width) > 0.05:
                         log(f"⚠️  Tube face widths differ: face1={tube_width:.3f}\" face2={f2_width:.3f}\" "
                             f"(using face1 width for both)")
@@ -1101,7 +1125,7 @@ def process_file():
                 pp.tab_spacing = tab_spacing
 
                 # Load and process DXF
-                pp.load_dxf(input_path)
+                pp.load_dxf(input_path, units_override)
                 pp.transform_coordinates(origin_corner, rotation, mirror=mirror)
                 pp.identify_perimeter_and_pockets()  # Must come BEFORE classify_holes to remove perimeter circles
                 pp.classify_holes()
@@ -1130,6 +1154,11 @@ def process_file():
             actual_filename = result.filename
             output_token = file_token_manager.register_file(output_path, actual_filename)
 
+        except (ControllerGcodeError, DxfUnitsError):
+            # Controller-dialect errors (no pause code, allowed_words violation) and DXF
+            # unit errors (an unconvertible $INSUNITS) must reach the route-level handler
+            # as a 400 with their message; other ValueErrors stay 500s here.
+            raise
         except Exception as e:
             log(f"❌ Post-processor API error: {e}")
             log(traceback.format_exc())
@@ -1196,6 +1225,13 @@ def process_file():
 
         return jsonify(response_data)
 
+    except ControllerGcodeError as e:
+        # Controller-dialect errors (missing pause code, allowed_words violation):
+        # the message IS the user-facing answer, no "invalid parameter" prefix.
+        return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # A DXF whose declared unit can't be converted: the message says what to do.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:
@@ -1213,7 +1249,8 @@ def process_job():
       - file_0, file_1, ... : one DXF per distinct part
       - job : JSON {material, tool_diameter, thickness, tab_spacing, machine_id,
                     stock:{width,height}, name,
-                    parts:[{file_index, name, place_x, place_y, rotation}]}
+                    parts:[{file_index, name, place_x, place_y, rotation, mirror,
+                            units}]}   units: unit override ('in', 'mm', ...), or null = file's
       - timestamp : client-local timestamp string
 
     Response: {success, filename(token), gcode, cycle_time, stock, parts:[...]}
@@ -1288,6 +1325,7 @@ def process_job():
             place_y = float(part.get('place_y', 0.0))
             rotation = float(part.get('rotation', 0))
             mirror = bool(part.get('mirror'))
+            units_override = parse_units_override(part.get('units'))
 
             pp = FRCPostProcessor(material_thickness=thickness, tool_diameter=tool_diameter,
                                   units='inch', config=team_config)
@@ -1295,7 +1333,7 @@ def process_job():
             if user_name:
                 pp.user_name = user_name
             pp.tab_spacing = tab_spacing
-            pp.load_dxf(saved_paths[fidx])
+            pp.load_dxf(saved_paths[fidx], units_override)
             pp.transform_coordinates('bottom-left', rotation,
                                      placement_offset=(place_x, place_y),
                                      enforce_bounds=False, mirror=mirror)
@@ -1381,6 +1419,13 @@ def process_job():
             'warnings': job_warnings,
         })
 
+    except ControllerGcodeError as e:
+        # Controller-dialect errors (missing pause code, allowed_words violation):
+        # the message IS the user-facing answer, no "invalid parameter" prefix.
+        return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # A DXF whose declared unit can't be converted: the message says what to do.
+        return jsonify({'error': str(e)}), 400
     except ValueError as e:
         return jsonify({'error': f'Invalid parameter value: {str(e)}'}), 400
     except Exception as e:
@@ -1414,12 +1459,14 @@ def part_outline():
         tmp.close()
         f.save(path)
 
-        geo = _compute_dxf_outline(path)
+        geo = _compute_dxf_outline(path, parse_units_override(request.form.get('units')))
         if not geo:
             return jsonify({'error': 'No geometry found in DXF'}), 400
         geo['success'] = True
         geo['name'] = Path(f.filename).stem
         return jsonify(geo)
+    except DxfUnitsError as e:
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         log(traceback.format_exc())
         return jsonify({'error': str(e)}), 500
@@ -2012,6 +2059,10 @@ def onshape_export_face():
         # Expected, user-facing failures from the 2.5D builder (bad face selection,
         # no parallel faces). 400, not 502 -- see the note above about Cloudflare.
         log(f"[EXPORT] multilayer failed: {e}")
+        return jsonify({'error': str(e)}), 400
+    except DxfUnitsError as e:
+        # The export declared a unit we can't convert: user-facing, like the other routes.
+        log(f"[EXPORT] DXF units: {e}")
         return jsonify({'error': str(e)}), 400
     except Exception as e:
         log(traceback.format_exc())

@@ -189,6 +189,39 @@ class TestConfigValidation(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertIn('materials', data)
 
+    def test_machine_gcode_dialect_block_accepted(self):
+        # The optional machine.gcode block (list of strings, bools, nulls) must pass
+        # validation untouched and resolve through TeamConfig.gcode_dialect.
+        yaml_text = (
+            'version: 2\n'
+            'default_machine: m\n'
+            'machines:\n'
+            '  m:\n'
+            '    name: "Omio EPL-4F"\n'
+            '    machine:\n'
+            '      controller: "Omio EPL-4F"\n'
+            '      gcode:\n'
+            '        modal_setup:\n'
+            '          - "G17  ; XY plane"\n'
+            '          - "G90  ; Absolute positioning"\n'
+            '        spindle_on: "M3"\n'
+            '        dwell: false\n'
+            '        coolant_mist: null\n'
+            '        coolant_flood: "M8"\n'
+            '        coolant_off: "M9"\n'
+            '        program_pause: null\n'
+            '        program_end: null\n'
+        )
+        data, warnings = validate_and_sanitize_config(yaml_text)
+        self.assertEqual(warnings, [])
+        gcode = data['machines']['m']['machine']['gcode']
+        self.assertEqual(gcode['modal_setup'], ['G17  ; XY plane', 'G90  ; Absolute positioning'])
+        self.assertIsNone(gcode['program_pause'])
+        self.assertIs(gcode['dwell'], False)
+        dialect = TeamConfig(data).gcode_dialect
+        self.assertEqual(dialect['modal_setup'], ['G17  ; XY plane', 'G90  ; Absolute positioning'])
+        self.assertIsNone(dialect['program_end'])
+
 
 if __name__ == '__main__':
     unittest.main()

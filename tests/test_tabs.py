@@ -23,7 +23,7 @@ from team_config import TeamConfig
 
 def _plate_with_l_pocket(path, scale=1.0):
     """A plate with one L-shaped through-pocket, the reported geometry."""
-    doc = ezdxf.new()
+    doc = ezdxf.new(units=1)
     msp = doc.modelspace()
     msp.add_lwpolyline([(0, 0), (12, 0), (12, 10), (0, 10)], close=True)
     s = scale

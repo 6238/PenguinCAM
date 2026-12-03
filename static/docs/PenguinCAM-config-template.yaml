@@ -7,6 +7,12 @@
 # - Machine-specific dimensions, tooling, and preferences
 #
 # All values are optional - any missing values will use Team 6238 defaults.
+#
+# UNITS: plain numbers are inches (lengths) and inches per minute (feed rates). Any
+# length or feed rate may carry a unit instead - quote it: x_max: "600mm",
+# diameter: "4mm", feed_rate: "1500mm/min" (also mm/s, m/min, ipm). Metric shop? Put a
+# unit on every length and feed so nothing is read as inches by mistake. For metric
+# G21 programs, set output_units: "mm" in the machine's gcode: block (see below).
 
 # =============================================================================
 # CONFIG VERSION AND DEFAULT MACHINE
@@ -61,6 +67,27 @@ machines:
       tube_jig_work_offset: "G55"       # Work offset for tube jig operations
 
       coolant: "Air"                    # Air, Flood, Mist, None
+
+      # OPTIONAL controller G-code dialect overrides (machine.gcode). The dialect is
+      # picked automatically from `controller` above (e.g. "Omio EPL-4F"); this block
+      # tweaks individual words on top. All keys optional; null omits that line.
+      # gcode:
+      #   modal_setup: ["G17  ; XY plane", "G94  ; Feed per minute", "G91.1  ; Arc centers incremental, IJK relative to start point", "G40  ; Cutter comp cancel", "G49  ; Tool length comp cancel", "G90  ; Absolute positioning"]
+      #   spindle_on: "S{rpm} M3"         # {rpm} = spindle speed; "M3" if no S word
+      #   dwell: true                     # false omits every G4 dwell line
+      #   coolant_mist: "M7"              # Air/Mist on-code; null -> none
+      #   coolant_flood: "M8"             # Flood on-code; null -> none
+      #   coolant_off: "M9"               # null -> no coolant-off line
+      #   program_pause: "M0"             # null -> controller cannot pause
+      #   program_end: "M30"              # null -> no program-end line
+      #   canned_drill_cycles: true       # false -> expand G83 peck drill into G0/G1, no G80
+      #   g53_park: true                  # false -> never emit G53, even with park_position
+      #   allowed_words: null             # list (or space/comma-separated string) of allowed
+      #                                   # G/M/S/T words; offending words FAIL generation;
+      #                                   # null = no check, empty list = fail closed
+      #   output_units: "inch"            # "mm" -> metric G21 programs, for any controller
+      #                                   # that is mm-only or that you run in mm
+      #                                   # (e.g. EPL-4F boxes bought before Mar 2021)
 
     # Default tooling for this machine
     default_tool:
@@ -328,6 +355,41 @@ machines:
     integrations:
       google_drive:
         enabled: false
+
+  # -------------------------------------------------------------------------
+  # MACHINE 3: any Omio router with an EPL-4F (EPL-Offline-4F) controller box.
+  # Per the official FAQ (https://www.omiocnc.com/tech-epl-offline.html) it supports
+  # only G0-G3 G17 G18 G19 G20 G21 G54-G59 G81 G82 G83 G90 G91 G98 G99 and
+  # M0 M3 M5 M8 M9 M10 M11 - no G94/G91.1/G40/G49/G4/G53/G80/M7/M30 and no S word.
+  # The controller name below selects that dialect automatically: shorter modal setup,
+  # M0 pauses, M3-only spindle, no dwells, no M30, no G53, peck drill expanded to G0/G1.
+  # Set spindle speed at the controller (no S word). With no G4 available, spin-up is
+  # gated by an extra "M0 ; Wait for spindle to reach speed, then press START" line
+  # after each spindle-on - press START again once the spindle is at speed.
+  # UNITS: PenguinCAM output is inches by default - set controller parameter #115 to "in".
+  # EPL boxes purchased before Mar 2021 do not support inch: for those, add
+  #   gcode:
+  #     output_units: "mm"
+  # under `machine:` below to get metric G21 programs, and leave #115 on mm.
+  # -------------------------------------------------------------------------
+  omio_epl:
+    name: "Omio router with EPL-4F controller"
+
+    machine:
+      manufacturer: "Omio"
+      controller: "Omio EPL-4F"       # profile: shorter modal setup, M0 pause, M3 only, no dwell/end
+
+      # Work envelope - PLACEHOLDERS: set these to your actual machine's travel
+      # (the EPL-4F is a controller, not a machine, so there is no fixed envelope).
+      dimensions:
+        x_max: 22.2
+        y_max: 30.3
+        z_max: 3.3
+
+      # no park_position (no G53) and no coolant on this controller
+
+    # Everything else (machining, tube_facing, materials, integrations) falls
+    # back to the Team 6238 defaults - add blocks here only if you need to override.
 
 # =============================================================================
 # NOTES

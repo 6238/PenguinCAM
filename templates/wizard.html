@@ -43,12 +43,22 @@
                 <p class="config-refresh-result {{ 'is-ok' if config_refresh_result.ok else 'is-warn' }}">{{ config_refresh_result.message }}</p>
                 {% endif %}
             </div>
-            <ol id="stepbar" aria-label="Steps">
-                <li data-step="setup" data-num="1" class="active" role="button" tabindex="0">Setup</li>
-                <li data-step="parts" data-num="2" role="button" tabindex="0">Parts</li>
-                <li data-step="layout" data-num="3" role="button" tabindex="0">Layout</li>
-                <li data-step="preview" data-num="4" role="button" tabindex="0">Preview</li>
-            </ol>
+            <div class="stepbar-row">
+                <ol id="stepbar" aria-label="Steps">
+                    <li data-step="setup" data-num="1" class="active" role="button" tabindex="0">Setup</li>
+                    <li data-step="parts" data-num="2" role="button" tabindex="0">Parts</li>
+                    <li data-step="layout" data-num="3" role="button" tabindex="0">Layout</li>
+                    <li data-step="preview" data-num="4" role="button" tabindex="0">Preview</li>
+                </ol>
+                <!-- Full-page (upload) only: Guided locks every step except the current one
+                     and walks Next/Back; Free-form unlocks all four, drops Next/Back, and
+                     checks a step off when it is actually complete. See wizard.js. -->
+                <label class="guided-toggle" id="guided-toggle" hidden
+                       title="Guided: one step at a time with Next/Back. Turn off for free-form: edit any step in any order.">
+                    <input type="checkbox" id="f-guided" checked>
+                    <span>Guided mode</span>
+                </label>
+            </div>
         </header>
 
         <main id="wiz-body">
@@ -182,6 +192,9 @@
             <!-- ===== PREVIEW ===== -->
             <section class="step" data-step="preview" hidden>
                 <h2>Preview &amp; Save</h2>
+                <!-- Free-form mode only: the preview is generated on demand rather than on
+                     arrival, since there is no "arriving" at a step. -->
+                <button type="button" class="btn primary small" id="btn-generate" hidden>Generate preview</button>
                 <div id="gen-status" class="hint"></div>
                 <div id="preview-result" hidden>
                     <div id="preview-stats"></div>

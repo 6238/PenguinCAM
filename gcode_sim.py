@@ -49,7 +49,10 @@ def parse_header_metadata(text):
 
     m = re.search(r"\(Units:\s*(\w+)", text, re.IGNORECASE)
     if m:
-        meta["units"] = "mm" if m.group(1).lower().startswith("mm") else "inch"
+        # "(Units: Millimeters ...)" is what PenguinCAM writes; "mm" kept for hand-written
+        # files. (Previously only "mm" matched, so a metric program read as inches.)
+        word = m.group(1).lower()
+        meta["units"] = "mm" if word.startswith(("mm", "millimet")) else "inch"
     elif re.search(r"^\s*G21\b", text, re.MULTILINE):
         meta["units"] = "mm"
     elif re.search(r"^\s*G20\b", text, re.MULTILINE):
@@ -69,6 +72,14 @@ def parse_header_metadata(text):
     m = re.search(r"\(\s*Tool:\s*([\d.]+)", text, re.IGNORECASE)
     if m:
         meta["tool_diameter"] = float(m.group(1))
+
+    # A program converted to mm at the exit (output_units: mm) keeps its comments in
+    # inches - its Units header says so - while its coordinates are mm. Scale the
+    # comment-derived sizes so they match the coordinates.
+    if re.search(r"\(Units:[^)]*converted from inches", text, re.IGNORECASE):
+        for key in ("material_thickness", "material_top", "tool_diameter"):
+            if key in meta:
+                meta[key] *= 25.4
 
     return meta
 

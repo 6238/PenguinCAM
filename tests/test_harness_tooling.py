@@ -17,7 +17,7 @@ from harness_pipeline import (
 
 def _dxf_with_circles(radii):
     """Write a DXF containing CIRCLEs of the given radii; return its path."""
-    doc = ezdxf.new()
+    doc = ezdxf.new(units=1)
     msp = doc.modelspace()
     for i, r in enumerate(radii):
         msp.add_circle((i * 10, 0), radius=r)
