@@ -34,6 +34,8 @@ new-config.yaml
 debug_*.dxf
 test_output_*.nc
 *-output*.nc
+# Hand-written controller self-test, not generated output: keep it tracked
+!PenguinCAM_Mach_LinuxCNC_SelfTest.nc
 
 # Backup files
 *.bak
