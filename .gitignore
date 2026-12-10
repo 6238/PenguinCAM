@@ -15,6 +15,7 @@ pyvenv.cfg
 # Environment / editor / deploy
 .env
 .obsidian
+.codex/
 .vercel
 .DS_Store
 .lock

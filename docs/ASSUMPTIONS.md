@@ -175,6 +175,16 @@ download the `.nc` file from PenguinCAM, copy it to a USB drive, and load it on 
 controller (accepted file types include `.nc`, `.ncc`, `.tap`, `.txt`, so the `.nc`
 download works as-is). The 0-10V spindle port is why the speed is set at the controller.
 
+**Do not run `PenguinCAM_Mach_LinuxCNC_SelfTest.nc` on an EPL-4F.** It is not a
+generic test: it is written for Mach3/Mach4/LinuxCNC routers whose Z homes to the top
+(`G91.1`, `(MSG,...)` prompts, a combined modal line, `G53`/`G28` retracts), so it is
+also wrong for Fanuc-style, Haas, Carbide Motion and GRBL controllers. It is
+hand-written, not generated, so it never passes through the dialect or the allowlist. It
+hardcodes inches (`G20`) and uses eight words outside the EPL-4F `allowed_words`: `G94`,
+`G91.1`, `G40`, `G49`, `G53`, `G28`, `G4`, `M30`, including machine-coordinate (`G53`)
+and reference (`G28`) moves. To check out an EPL-4F, generate a program from a test part
+with the EPL-4F profile instead, and dry-run it above the stock first.
+
 A program that *needs* an operator pause (e.g. `pause_before_perimeter`, or the tube-flip
 pause in tube operations) cannot be generated for a controller with `program_pause: null`:
 generation raises a clear error telling the operator to disable the pause option or
