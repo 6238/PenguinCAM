@@ -30,7 +30,7 @@ class TestControllerPortability(unittest.TestCase):
     G53 machine park and coolant M-codes are opt-in via config."""
 
     def _flat_gcode(self, cfg=None):
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)   # simple square
         path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
         try:
@@ -73,6 +73,490 @@ class TestControllerPortability(unittest.TestCase):
         self.assertIn('G53 G0 Z-0.5000', g)
 
 
+class TestGcodeDialect(unittest.TestCase):
+    """Controller G-code dialect (team_config.CONTROLLER_PROFILES + machine.gcode):
+    the default profile reproduces the historical output exactly, the Omio EPL-4F
+    profile strips words that controller does not support, and per-machine YAML
+    overrides (including explicit nulls) are honored."""
+
+    def _flat_gcode(self, cfg=None):
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)   # simple square
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg) if cfg else FRCPostProcessor(0.25, 0.157)
+            pp.apply_material_preset('aluminum')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            return pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').gcode
+        finally:
+            os.remove(path)
+
+    @staticmethod
+    def _cfg(machine=None, machining=None):
+        entry = {'name': 'M'}
+        if machine:
+            entry['machine'] = machine
+        if machining:
+            entry['machining'] = machining
+        return TeamConfig({'version': 2, 'default_machine': 'm',
+                           'machines': {'m': entry}})
+
+    @staticmethod
+    def _code_only(gcode):
+        """Non-comment part of each line (comments after ';' or inside parens stripped)."""
+        return '\n'.join(l.split(';')[0].split('(')[0] for l in gcode.splitlines())
+
+    @staticmethod
+    def _word(codes, word):
+        return re.search(rf'(?<![A-Za-z0-9.]){re.escape(word)}(?![0-9.])', codes)
+
+    def test_default_output_still_has_full_word_set(self):
+        g = self._flat_gcode()
+        self.assertIn('G94', g)
+        self.assertIn('G91.1', g)
+        self.assertRegex(g, r'S18000 M3')
+        self.assertIn('G4 P2', g)
+        self.assertIn('M30  ; Program end', g)
+        self.assertIn('(Arc centers: Incremental - G91.1)', g)
+
+    def test_omio_epl4f_profile_strips_unsupported_words(self):
+        g = self._flat_gcode(self._cfg(machine={'controller': 'Omio EPL-4F'}))
+        codes = self._code_only(g)
+        for word in ('G94', 'G91.1', 'G40', 'G49', 'G4', 'G53', 'M7', 'M30'):
+            self.assertIsNone(self._word(codes, word), f'{word} must not appear: {codes}')
+        self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', codes), 'no S word on EPL-4F')
+        for word in ('G17', 'G90', 'G20', 'G54', 'M3', 'M5'):
+            self.assertIsNotNone(self._word(codes, word), f'{word} must still appear')
+        self.assertNotIn('(Arc centers: Incremental - G91.1)', g)
+
+    def test_gcode_yaml_override_and_null_omit(self):
+        cfg = TeamConfig.from_yaml("""
+machine:
+  name: "Test"
+  controller: "Generic"
+  coolant: "Air"
+  gcode:
+    spindle_on: "M3 S{rpm}"
+    program_end: "M2"
+    coolant_off: null
+""")
+        g = self._flat_gcode(cfg)
+        codes = self._code_only(g)
+        self.assertRegex(g, r'M3 S18000  ; Spindle on')       # spindle_on template honored
+        self.assertIn('M2  ; Program end', g)                  # program_end override honored
+        self.assertIsNone(self._word(codes, 'M30'))
+        self.assertIsNotNone(self._word(codes, 'M7'))          # coolant_mist default kept
+        self.assertIsNone(self._word(codes, 'M9'))             # explicit null omits coolant-off
+
+    def test_epl4f_pause_before_perimeter_emits_m0(self):
+        # The official EPL-Offline-4F FAQ confirms M0 is supported, so the stock EPL-4F
+        # profile pauses with M0 instead of raising.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        g = self._flat_gcode(cfg)
+        codes = self._code_only(g)
+        self.assertIsNotNone(self._word(codes, 'M0'))
+        self.assertIn('M0  ; Program pause', g)
+        used = set()
+        for line in codes.splitlines():
+            used.update(re.findall(r'[GM]\d+(?:\.\d+)?', line))
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+        self.assertEqual(set(), used - self.EPL4F_ALLOWED)
+
+    def test_null_program_pause_override_still_raises_clear_error(self):
+        # The error path stays reachable: an explicit program_pause: null disables pausing.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F',
+                                 'gcode': {'program_pause': None}},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        with self.assertRaises(ValueError) as cm:
+            self._flat_gcode(cfg)
+        msg = str(cm.exception)
+        self.assertIn('Omio EPL-4F', msg)
+        self.assertIn('program_pause', msg)
+        self.assertTrue(all(ord(c) < 128 for c in msg), 'error message must be ASCII')
+
+    def test_epl4f_tube_facing_generates_with_flip_pause(self):
+        # Stock EPL-4F profile: the tube flip pause works (M0 per the official FAQ),
+        # and the program carries no G4 dwell, no M30, no G53, and no S word.
+        cfg = self._cfg(machine={'controller': 'epl4f'})       # alias resolves to EPL-4F
+        pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+        pp.apply_material_preset('aluminum')
+        result = pp.generate_tube_facing_gcode(tube_size='1x1', timestamp='2026-07-31 12:00')
+        self.assertTrue(result.success)
+        codes = self._code_only(result.gcode)
+        self.assertIsNone(self._word(codes, 'G4'))
+        self.assertIsNone(self._word(codes, 'M30'))
+        self.assertIsNone(self._word(codes, 'G53'))
+        self.assertIsNotNone(self._word(codes, 'M0'))
+        self.assertIsNotNone(self._word(codes, 'M3'))
+        for line in codes.splitlines():
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+
+    # Words the Omio EPL-4F controller supports (goal: nothing else in non-comment parts).
+    EPL4F_ALLOWED = {'G0', 'G1', 'G2', 'G3', 'G17', 'G18', 'G19', 'G20', 'G21',
+                     'G54', 'G55', 'G56', 'G57', 'G58', 'G59',
+                     'G81', 'G82', 'G83', 'G90', 'G91', 'G98', 'G99',
+                     'M0', 'M3', 'M5', 'M8', 'M9', 'M10', 'M11'}
+
+    def _peck_hole_gcode(self, cfg=None, hole_radius=0.079):
+        """Flat part with a small hole, which takes the peck-drill path."""
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)
+        msp.add_circle((2, 2), hole_radius)   # peck drill, not helical
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg) if cfg else FRCPostProcessor(0.25, 0.157)
+            pp.apply_material_preset('plywood')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            result = pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+            self.assertTrue(result.success)
+            return result.gcode, pp.cut_depth
+        finally:
+            os.remove(path)
+
+    def test_default_peck_hole_still_uses_g83_q_and_g80(self):
+        g, _ = self._peck_hole_gcode()
+        self.assertRegex(g, r'G83 .*Q\d')
+        self.assertIn('G80  ; Cancel canned cycle', g)
+
+    def test_epl4f_peck_hole_expands_to_g0_g1_only(self):
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'})
+        g, cut_depth = self._peck_hole_gcode(cfg)
+        codes = self._code_only(g)
+        # No canned cycle words at all on EPL-4F.
+        self.assertIsNone(self._word(codes, 'G83'))
+        self.assertIsNone(self._word(codes, 'G80'))
+        # Every emitted word is in the EPL-4F allowlist, and no S word.
+        used = set()
+        for line in codes.splitlines():
+            used.update(re.findall(r'[GM]\d+(?:\.\d+)?', line))
+            self.assertIsNone(re.search(r'(?<![A-Za-z])S\d', line), line)
+        self.assertEqual(set(), used - self.EPL4F_ALLOWED)
+        # The expanded peck loop reaches the final depth...
+        feed_z = [float(m.group(1)) for m in
+                  (re.match(r'G1 Z(-?[\d.]+)', l) for l in codes.splitlines()) if m]
+        self.assertTrue(feed_z)
+        self.assertAlmostEqual(cut_depth, min(feed_z), places=4)
+        # ...and ends the peck block back at the R plane (0.1 above material top = 0.35).
+        self.assertIn('G0 Z0.3500  ; Retract to R plane, clear chips', g)
+
+    def test_epl4f_nonpure_peck_hole_returns_to_full_depth_before_spiral(self):
+        # d=0.18 hole with a 0.157 tool: peck drill (d < 1.2x tool) but NOT pure
+        # (toolpath radius 0.0115 > tolerance), so a spiral clearing pass follows.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'})
+        g, cut_depth = self._peck_hole_gcode(cfg, hole_radius=0.09)
+        self.assertIn('(Spiral clear from center', g)   # non-pure: spiral really runs
+        self._assert_return_to_depth_before_spiral(g, cut_depth)
+
+    def test_default_canned_peck_also_returns_to_full_depth_before_spiral(self):
+        # Both drilling paths end at the R plane, so both must feed back down the
+        # drilled bore before spiraling - the canned G83/G80 path included.
+        g, cut_depth = self._peck_hole_gcode(hole_radius=0.09)
+        self.assertIn('G80  ; Cancel canned cycle', g)
+        self._assert_return_to_depth_before_spiral(g, cut_depth)
+
+    def _assert_return_to_depth_before_spiral(self, g, cut_depth):
+        lines = g.splitlines()
+        spiral_i = next(i for i, l in enumerate(lines) if l.startswith('(Spiral clear'))
+        first_spiral_move = next(i for i in range(spiral_i, len(lines))
+                                 if lines[i].split(';')[0].strip().startswith('G1 X'))
+        prev_code = next(lines[i].split(';')[0].strip() for i in range(first_spiral_move - 1, -1, -1)
+                         if lines[i].split(';')[0].strip() and not lines[i].lstrip().startswith('('))
+        # The last motion before the first spiral X/Y move feeds back down to full depth.
+        self.assertEqual(f'G1 Z{cut_depth:.4f} F35.0', prev_code)
+
+    def test_epl4f_park_position_emits_no_g53(self):
+        park = {'x': 1.0, 'y': 2.0, 'z': -0.5}
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F', 'park_position': park})
+        g = self._flat_gcode(cfg)
+        self.assertNotIn('G53', self._code_only(g))
+        # Sanity: the default dialect still parks when park_position is set.
+        g_default = self._flat_gcode(self._cfg(machine={'park_position': park}))
+        self.assertIn('G53 G0 X1.0 Y2.0', g_default)
+
+    def _dialect(self, gcode, controller='Generic'):
+        return self._cfg(machine={'controller': controller, 'gcode': gcode}).gcode_dialect
+
+    def test_dialect_override_type_robustness(self):
+        # spindle_on may NOT be omitted: null/empty keeps the profile value.
+        self.assertEqual('S{rpm} M3', self._dialect({'spindle_on': None})['spindle_on'])
+        self.assertEqual('S{rpm} M3', self._dialect({'spindle_on': '   '})['spindle_on'])
+        self.assertEqual('M3', self._dialect({'spindle_on': 'M3'})['spindle_on'])
+        # Code-string keys: non-string, non-null values are ignored (profile kept)...
+        self.assertEqual('M9', self._dialect({'coolant_off': 123})['coolant_off'])
+        # ...while an explicit null still means "omit".
+        self.assertIsNone(self._dialect({'coolant_off': None})['coolant_off'])
+        # Newlines/CR collapse to a single space.
+        self.assertEqual('M2', self._dialect({'program_end': 'M2\r\n'})['program_end'])
+        # Bool keys accept real bools and true/false/yes/no strings; junk keeps profile.
+        self.assertIs(self._dialect({'dwell': 'no'})['dwell'], False)
+        self.assertIs(self._dialect({'dwell': 'FALSE'})['dwell'], False)
+        self.assertIs(self._dialect({'dwell': True})['dwell'], True)
+        self.assertIs(self._dialect({'dwell': 'banana'})['dwell'], True)
+        self.assertIs(self._dialect({'g53_park': 'no'})['g53_park'], False)
+        self.assertIs(self._dialect({'canned_drill_cycles': 1})['canned_drill_cycles'], True)
+        # modal_setup: string -> one-item list; null -> []; wrong type -> profile value.
+        self.assertEqual(['G17 G90'], self._dialect({'modal_setup': 'G17\nG90'})['modal_setup'])
+        self.assertEqual([], self._dialect({'modal_setup': None})['modal_setup'])
+        self.assertEqual(6, len(self._dialect({'modal_setup': 5})['modal_setup']))
+        # List items that are not strings are dropped, not stringified; empty ones too.
+        self.assertEqual([], self._dialect({'modal_setup': [None]})['modal_setup'])
+        self.assertEqual(['G90'], self._dialect({'modal_setup': [5, 'G90']})['modal_setup'])
+        self.assertEqual(['G17'], self._dialect({'modal_setup': ['   ', 'G17', {'x': 1}]})['modal_setup'])
+        # A non-dict gcode: block is ignored entirely.
+        cfg = self._cfg(machine={'controller': 'Generic', 'gcode': 'M0'})
+        self.assertEqual('M0', cfg.gcode_dialect['program_pause'])
+        self.assertEqual('S{rpm} M3', cfg.gcode_dialect['spindle_on'])
+
+    GATE_LINE = 'M0  ; Wait for spindle to reach speed, then press START'
+
+    def _epl4f(self, **machine):
+        machine.setdefault('controller', 'Omio EPL-4F')
+        return self._cfg(machine=machine)
+
+    def test_epl4f_spinup_gate_after_spindle_and_coolant(self):
+        # No G4 on EPL-4F: the spin-up wait becomes a pause gate, placed exactly where
+        # the G4 line would be - after spindle-on and after coolant-on.
+        g = self._flat_gcode(self._epl4f(coolant='Flood'))
+        self.assertIn(self.GATE_LINE, g)
+        lines = g.splitlines()
+        i_m3 = next(i for i, l in enumerate(lines) if l.split(';')[0].strip().startswith('M3'))
+        i_m8 = next(i for i, l in enumerate(lines) if l.split(';')[0].strip().startswith('M8'))
+        i_gate = next(i for i, l in enumerate(lines) if self.GATE_LINE in l)
+        self.assertLess(i_m3, i_m8)
+        self.assertLess(i_m8, i_gate)
+        self.assertIsNone(self._word(self._code_only(g), 'G4'))
+
+    def test_epl4f_multipart_job_has_single_header_gate(self):
+        cfg = self._epl4f()
+        parts = []
+        for name, x in (('A', 0.0), ('B', 6.0)):
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+            pp.apply_material_preset('plywood')
+            doc = ezdxf.new(units=1); msp = doc.modelspace()
+            msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)
+            path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+            try:
+                pp.load_dxf(path)
+                pp.transform_coordinates('bottom-left', 0)
+                pp.identify_perimeter_and_pockets()
+                pp.classify_holes()
+                phases = pp.generate_part_phases()
+            finally:
+                os.remove(path)
+            parts.append({'name': name, 'place_x': x, 'place_y': 0.0, 'rotation': 0,
+                          'interior': phases['interior'], 'perimeter': phases['perimeter'],
+                          'tab_removal': phases['tab_removal']})
+        header_pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+        header_pp.apply_material_preset('plywood')
+        result = assemble_job_gcode(parts, header_pp=header_pp, timestamp='2026-06-30 12:00:00')
+        self.assertTrue(result.success)
+        # One gate in the shared header - not one per part.
+        self.assertEqual(1, result.gcode.count('Wait for spindle to reach speed'))
+
+    def test_epl4f_pause_program_has_operator_pause_plus_two_gates(self):
+        # pause_before_perimeter on EPL-4F: header gate + operator pause + restart gate.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F'},
+                        machining={'fixturing': {'pause_before_perimeter': True}})
+        g = self._flat_gcode(cfg)
+        self.assertEqual(1, g.count('M0  ; Program pause'))
+        self.assertEqual(2, g.count('Wait for spindle to reach speed'))
+        self.assertIn('( No G4 dwell on this controller', g)
+
+    def test_no_dwell_no_pause_emits_no_gate_and_no_error(self):
+        # dwell false + program_pause null: no gate, and a pause-free program still
+        # generates without raising.
+        cfg = self._cfg(machine={'controller': 'Omio EPL-4F',
+                                 'gcode': {'program_pause': None}})
+        g = self._flat_gcode(cfg)
+        self.assertNotIn('Wait for spindle to reach speed', g)
+        self.assertIsNone(self._word(self._code_only(g), 'G4'))
+
+    def test_epl4f_aliases_resolve(self):
+        for alias in ('omio epl4f', 'epl-4f', 'epl4f', 'epl-offline-4f',
+                      'omio epl-offline-4f', 'omio-epl-4f', 'epl 4f', ' OMIO EPL-4F '):
+            dialect = self._cfg(machine={'controller': alias}).gcode_dialect
+            self.assertEqual('M3', dialect['spindle_on'], alias)
+            self.assertIs(dialect['g53_park'], False, alias)
+            self.assertIs(dialect['canned_drill_cycles'], False, alias)
+            self.assertEqual('M0', dialect['program_pause'], alias)
+
+
+class TestAllowedWords(unittest.TestCase):
+    """The allowed_words safety net: a per-controller allowlist of G/M/S/T words.
+    Offenders fail generation loudly (GCodeWordError); nothing is ever stripped."""
+
+    def _cfg(self, machine):
+        return TeamConfig({'version': 2, 'default_machine': 'm',
+                           'machines': {'m': {'name': 'M', 'machine': machine}}})
+
+    def _rich_pp(self, cfg):
+        """Processor loaded with a part exercising every feature: perimeter, pocket,
+        helical hole, pure peck hole, non-pure peck hole."""
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (6, 0), (6, 6), (0, 6)], close=True)      # perimeter
+        msp.add_lwpolyline([(4, 4), (5, 4), (5, 5), (4, 5)], close=True)        # pocket
+        msp.add_circle((1.5, 1.5), 0.30)   # d=0.60 -> helical
+        msp.add_circle((1.5, 4.5), 0.079)  # d=0.158 -> pure peck
+        msp.add_circle((4.5, 1.5), 0.09)   # d=0.18 -> peck + spiral
+        path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
+        try:
+            pp = FRCPostProcessor(0.25, 0.157, config=cfg)
+            pp.apply_material_preset('plywood')
+            pp.load_dxf(path)
+            pp.transform_coordinates('bottom-left', 0)
+            pp.identify_perimeter_and_pockets()
+            pp.classify_holes()
+            return pp
+        finally:
+            os.remove(path)
+
+    def test_default_profile_has_no_check(self):
+        self.assertIsNone(TeamConfig().gcode_dialect['allowed_words'])
+
+    def test_epl4f_profile_passes_its_own_allowed_words(self):
+        # Every program shape must self-check against the profile's list.
+        cfg = self._cfg({'controller': 'Omio EPL-4F', 'coolant': 'Flood'})
+        cfg_pause = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M',
+            'machine': {'controller': 'Omio EPL-4F', 'coolant': 'Flood'},
+            'machining': {'fixturing': {'pause_before_perimeter': True}}}}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+        pp = self._rich_pp(cfg_pause)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+        # 2-part job (header_pp carries the dialect)
+        p1, p2 = self._rich_pp(cfg), self._rich_pp(cfg)
+        parts = []
+        for name, x in (('A', 0.0), ('B', 8.0)):
+            phases = p1.generate_part_phases() if name == 'A' else p2.generate_part_phases()
+            parts.append({'name': name, 'place_x': x, 'place_y': 0.0, 'rotation': 0,
+                          'interior': phases['interior'], 'perimeter': phases['perimeter'],
+                          'tab_removal': phases['tab_removal']})
+        job = assemble_job_gcode(parts, header_pp=p1, timestamp='2026-06-30 12:00:00')
+        self.assertTrue(job.success)
+        # Tube facing and tube pattern
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_tube_facing_gcode(tube_size='1x1', timestamp='2026-07-31 12:00').success)
+        pp = self._rich_pp(cfg)
+        r = pp.generate_tube_pattern_gcode(tube_height=1.0, square_end=True, cut_to_length=True,
+                                           tube_width=1.0, tube_length=12.0,
+                                           timestamp='2026-07-31 12:00')
+        self.assertTrue(r.success)
+
+    def test_enforcement_names_word_and_line(self):
+        from gcode_hygiene import GCodeWordError
+        cfg = self._cfg({'controller': 'Generic',
+                         'gcode': {'allowed_words': ['G0', 'G1', 'G17', 'G20', 'G54', 'G90',
+                                                     'M3', 'M5', 'M30']}})  # no G94/G91.1/G40/G49
+        pp = self._rich_pp(cfg)
+        with self.assertRaises(GCodeWordError) as cm:
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+        msg = str(cm.exception)
+        self.assertIn('G94', msg)
+        self.assertIn('allowed_words', msg)
+        self.assertIn('line ', msg)
+        self.assertTrue(all(ord(c) < 128 for c in msg))
+
+    def test_s_word_requires_bare_s_entry(self):
+        from gcode_hygiene import GCodeWordError
+        base = {'controller': 'Omio EPL-4F', 'gcode': {'spindle_on': 'S{rpm} M3'}}
+        pp = self._rich_pp(self._cfg(dict(base)))
+        with self.assertRaises(GCodeWordError) as cm:
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+        self.assertIn('S (', str(cm.exception))
+        # Adding the bare letter "S" to the profile's list lets it pass.
+        cfg = self._cfg({'controller': 'Omio EPL-4F',
+                         'gcode': {'spindle_on': 'S{rpm} M3',
+                                   'allowed_words': 'G0 G1 G2 G3 G17 G20 G54 G90 M0 M3 M5 M8 M9 S'}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+
+    def test_null_disables_check_even_for_profile_with_list(self):
+        cfg = self._cfg({'controller': 'Omio EPL-4F',
+                         'gcode': {'allowed_words': None, 'spindle_on': 'S{rpm} M3'}})
+        pp = self._rich_pp(cfg)
+        self.assertTrue(pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00').success)
+
+    def test_empty_list_fails_closed(self):
+        from gcode_hygiene import GCodeWordError
+        cfg = self._cfg({'controller': 'Generic', 'gcode': {'allowed_words': []}})
+        pp = self._rich_pp(cfg)
+        with self.assertRaises(GCodeWordError):
+            pp.generate_gcode(suggested_filename='p', timestamp='2026-07-31 12:00')
+
+    def test_normalization_forms(self):
+        # Single string of words split on spaces/commas; entries uppercased, leading
+        # zeros removed numerically, decimals kept; invalid entries dropped.
+        d = self._cfg({'controller': 'Generic',
+                       'gcode': {'allowed_words': 'G0, G1 g01 M03 G91.1 S bogus 5'}}).gcode_dialect
+        self.assertEqual(('G0', 'G1', 'G91.1', 'M3', 'S'), d['allowed_words'])
+        d = self._cfg({'controller': 'Generic',
+                       'gcode': {'allowed_words': ['G00', 'M03']}}).gcode_dialect
+        self.assertEqual(('G0', 'M3'), d['allowed_words'])
+
+    def test_word_extraction_rules(self):
+        from gcode_hygiene import find_disallowed_words
+        # G00/G01 equivalence: emitted G0 matches listed G00.
+        self.assertEqual([], find_disallowed_words(['G0 X1', 'G1 Y1'], ('G00', 'G01')))
+        # G91.1 stays distinct from G91.
+        self.assertEqual([('G91.1', 1, 'G91.1')], find_disallowed_words(['G91.1'], ('G91',)))
+        self.assertEqual([], find_disallowed_words(['G91.1'], ('G91.1',)))
+        # Words inside paren or ';' comments are ignored; lowercase words are caught.
+        self.assertEqual([], find_disallowed_words(['(G94 G53 in a comment)  ; M30 too',
+                                                    'g0 x0'], ('G0',)))
+        self.assertEqual([('G53', 1, 'G53 G0 Z-1')],
+                         find_disallowed_words(['G53 G0 Z-1'], ('G0',)))
+        # S/T words check against the bare letter only.
+        self.assertEqual([('S', 1, 'S18000 M3')], find_disallowed_words(['S18000 M3'], ('M3',)))
+        self.assertEqual([], find_disallowed_words(['S18000 M3', 'T2'], ('M3', 'S', 'T')))
+        # Other address letters (X Y Z F R Q ...) are not checked.
+        self.assertEqual([], find_disallowed_words(['G0 X1 Y2 Z-3 F75 R0.5 Q0.05'], ('G0',)))
+
+    def test_malformed_entries_and_words_cannot_crash(self):
+        from gcode_hygiene import normalize_allowed_words, find_disallowed_words
+        # Malformed allowed-list entries are dropped like any invalid entry, not crashes.
+        self.assertEqual((), normalize_allowed_words(['G..', 'G1.2.3', 'M.', 'G', 5]))
+        self.assertEqual(('G1',), normalize_allowed_words(['G1.', 'G1']))   # entry G1. is invalid, G1 kept
+        # "G1." as a program word reads as G1.
+        self.assertEqual([], find_disallowed_words(['G1. X0'], ('G1',)))
+        self.assertEqual([('G1', 1, 'G1. X0')], find_disallowed_words(['G1. X0'], ('G0',)))
+
+    def test_oversized_and_malformed_words_fail_closed(self):
+        from gcode_hygiene import normalize_allowed_words, find_disallowed_words
+        # An overflow-sized entry is dropped without crashing (bounded to 4+4 digits).
+        self.assertEqual((), normalize_allowed_words(['G' + '9' * 400, 'M' + '0' * 400]))
+        self.assertEqual(('G1234', 'M9999'), normalize_allowed_words(['G1234', 'M9999']))
+        self.assertEqual((), normalize_allowed_words(['G12345']))           # 5 digits: invalid
+        # When enforcing, an oversized or malformed program word is an OFFENDER (raw
+        # token text), never silently skipped and never a crash.
+        big = 'G' + '9' * 400
+        self.assertEqual([(big, 1, big)], find_disallowed_words([big], ('G0',)))
+        self.assertEqual([('G1.2.3', 1, 'G1.2.3')], find_disallowed_words(['G1.2.3'], ('G0',)))
+        self.assertEqual([('G..', 1, 'G.. X0')], find_disallowed_words(['G.. X0'], ('G0',)))
+        self.assertEqual([('G', 1, 'G X0')], find_disallowed_words(['G X0'], ('G0',)))  # bare G letter
+        # A lone dot is not a number: G./M./S./T. are each reported as offenders, even
+        # when the allowed list contains the otherwise-matching word.
+        for tok in ('G.', 'M.', 'S.', 'T.'):
+            allowed = ('G0', 'M0', 'S', 'T') if tok[0] in 'GM' else ('S', 'T', 'G0', 'M0')
+            self.assertEqual([(tok, 1, tok + ' X0')],
+                             find_disallowed_words([tok + ' X0'], allowed))
+        # ...but a well-formed word still normalizes (G91.10 == G91.1, distinct from G91).
+        self.assertEqual([], find_disallowed_words(['G91.10'], ('G91.1',)))
+        self.assertEqual([('G91.1', 1, 'G91.10')], find_disallowed_words(['G91.10'], ('G91',)))
+        # And the dialect property itself survives a hostile entry without crashing.
+        cfg = TeamConfig({'version': 2, 'default_machine': 'm', 'machines': {'m': {
+            'name': 'M', 'machine': {'controller': 'Generic',
+                                     'gcode': {'allowed_words': ['G' + '9' * 400, 'G0']}}}}})
+        self.assertEqual(('G0',), cfg.gcode_dialect['allowed_words'])
+
+
 class TestFirstPlungeClearanceRapid(unittest.TestCase):
     """At job start the tool sits up at safe_height (which can be several inches, well
     above any fixture). The FIRST feature must rapid (G0) down to the clearance plane
@@ -97,7 +581,7 @@ machining:
 
     def _gcode(self):
         cfg = TeamConfig.from_yaml(self.CONFIG_YAML)
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         msp.add_lwpolyline([(0, 0), (6, 0), (6, 6), (0, 6)], close=True)  # perimeter
         msp.add_circle((3, 3), 0.6)                                       # + a millable hole
         path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
@@ -136,7 +620,7 @@ class TestSharedDxfStitcher(unittest.TestCase):
     import and the 2.5D reconstruction; lock its contract directly."""
 
     def _msp(self):
-        return ezdxf.new().modelspace()
+        return ezdxf.new(units=1).modelspace()
 
     def test_lines_and_ellipse_arc_close(self):
         msp = self._msp()
@@ -224,7 +708,7 @@ class TestEllipsePerimeterStitching(unittest.TestCase):
 
     def test_ellipse_arc_closes_perimeter(self):
         # A closed loop of 3 lines + 1 ELLIPSE arc (the top edge bulges out).
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         msp.add_line((0, 0), (10, 0))
         msp.add_line((10, 0), (10, 5))
         msp.add_line((0, 5), (0, 0))
@@ -236,7 +720,7 @@ class TestEllipsePerimeterStitching(unittest.TestCase):
 
     def test_full_ellipse_is_standalone_pocket(self):
         # A perimeter plus a full ELLIPSE inside it -> the ellipse is its own closed loop.
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         for a, b in [((0, 0), (20, 0)), ((20, 0), (20, 20)), ((20, 20), (0, 20)), ((0, 20), (0, 0))]:
             msp.add_line(a, b)
         msp.add_ellipse(center=(10, 10), major_axis=(3, 0), ratio=0.5,
@@ -249,13 +733,13 @@ class TestEllipsePerimeterStitching(unittest.TestCase):
         # The 2.5D path rebuilds its own DXF (solid HATCH) from Onshape geometry with a
         # separate stitcher; it must also handle ELLIPSE arcs or curved corners break.
         from onshape_integration import OnshapeClient
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         msp.add_line((0, 0), (10, 0))
         msp.add_line((10, 0), (10, 5))
         msp.add_line((0, 5), (0, 0))
         msp.add_ellipse(center=(5, 5), major_axis=(5, 0), ratio=0.4,
                         start_param=0, end_param=math.pi)
-        target = ezdxf.new().modelspace()
+        target = ezdxf.new(units=1).modelspace()
         OnshapeClient()._convert_geometry_to_solid_hatch(msp, target, 'layer0')
         # The solid region must span the full closed boundary (~10 x 7 incl. the arc bulge),
         # which is only possible if the ellipse arc was stitched into the perimeter.
@@ -751,7 +1235,7 @@ class TestFilenameSanitization(unittest.TestCase):
         self.assertEqual(os.path.basename(os.path.join('/tmp/out', fn)), fn)
 
     def test_generate_gcode_produces_safe_filename_end_to_end(self):
-        doc = ezdxf.new(); msp = doc.modelspace()
+        doc = ezdxf.new(units=1); msp = doc.modelspace()
         msp.add_lwpolyline([(0, 0), (4, 0), (4, 4), (0, 4)], close=True)
         path = tempfile.mktemp(suffix='.dxf'); doc.saveas(path)
         try:
@@ -1943,7 +2427,7 @@ class TestMultilayerGeometrySubtraction(unittest.TestCase):
         """
         import ezdxf
 
-        doc = ezdxf.new('R2010')
+        doc = ezdxf.new('R2010', units=1)
         msp = doc.modelspace()
 
         for layer_name, shapes in layers_data.items():
@@ -2197,7 +2681,7 @@ class TestConcentricCircleDepths(unittest.TestCase):
         import ezdxf
         from shapely.geometry import Point, Polygon as ShapelyPolygon
 
-        doc = ezdxf.new('R2010')
+        doc = ezdxf.new('R2010', units=1)
         msp = doc.modelspace()
 
         for layer_name, shapes in layers.items():
@@ -2638,7 +3122,7 @@ class TestMultiTier25D(unittest.TestCase):
 
     def _create_dxf(self, filename, layers):
         import ezdxf
-        doc = ezdxf.new('R2010')
+        doc = ezdxf.new('R2010', units=1)
         msp = doc.modelspace()
         for name, rects in layers.items():
             if name not in doc.layers:
@@ -2761,7 +3245,7 @@ class TestIslandBosses(unittest.TestCase):
             x, y, w, h = r
             return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
 
-        doc = ezdxf.new('R2010')
+        doc = ezdxf.new('R2010', units=1)
         msp = doc.modelspace()
         for name in ('Z_0p500', 'Z_0p150', 'Z_0p000'):
             if name not in doc.layers:

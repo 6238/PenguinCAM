@@ -90,6 +90,31 @@ Three layers, because no single one is sufficient (`gcode_hygiene.py`):
 
 Add new G-code-emitting modules to `GCODE_SOURCES` in `tests/test_gcode_hygiene.py`.
 
+### Controller G-code Dialects
+
+Controller-specific words are NOT hard-coded in the post-processor. They resolve per
+machine through `CONTROLLER_PROFILES` + `TeamConfig.gcode_dialect` (`team_config.py`):
+default profile -> profile matched by `machine.controller` (e.g. "Omio EPL-4F", with
+aliases) -> per-machine `machine.gcode:` YAML overrides (explicit null = omit that
+line, except `spindle_on`, which keeps the profile value; values are type-checked). Any new controller-specific word must go through the
+dialect helpers in `frc_cam_postprocessor.py` (`_modal_setup_gcode`, `_spindle_on_word`,
+`_spindle_wait_gcode`, `_dwell_gcode`, `_program_pause_gcode`, `_program_end_gcode`,
+the coolant helpers, `_park_gcode`, and the `canned_drill_cycles` branch) rather than
+being hard-coded. The `default` profile output must stay byte-identical for existing
+configs. Profiles that ship an `allowed_words` list must pass their own list for every
+program shape; the check fails generation loudly and never strips or rewrites words.
+Metric output (`output_units: mm`) is a conversion at the exit inside `finalize_gcode()`,
+never in the generators: keep the internals in inches and emit `G20`, and the converter
+handles the rest (see `tests/test_metric_output.py`).
+See `docs/ASSUMPTIONS.md` section 4 for the key reference and the EPL-4F
+profile. `AGENTS.md` at the repo root carries the same rules for any coding agent.
+
+### DXF Units
+Load every DXF through `dxf_geometry.read_dxf(path, target)`, never `ezdxf.readfile()`
+directly: it honors `$INSUNITS` so a mm/cm/m export is converted instead of read as
+inches. Any DXF the app or a test writes must declare its unit (`ezdxf.new(..., units=1)`
+for inch geometry), because `ezdxf.new()` defaults to meters. See `tests/test_dxf_units.py`.
+
 ### Best Practices
 When generating G-code comments:
 1. Use commas or semicolons instead of nested parentheses

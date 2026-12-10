@@ -1,5 +1,14 @@
-(PenguinCAM Machine Compatibility Self-Test)
-(VERIFY ALL MOTION VISUALLY — NO CUTTING)
+(PenguinCAM Self-Test for Mach3, Mach4 and LinuxCNC routers ONLY)
+(VERIFY ALL MOTION VISUALLY - NO CUTTING)
+(NOT A GENERIC TEST. Written for Mach3, Mach4 and LinuxCNC routers only.)
+(Tests 1, 2 and 4 assume machine Z0 and the G28 position are at the TOP)
+(of Z travel, Z homes upward. Check your homing setup before running.)
+(DO NOT RUN ON: Omio EPL-4F, which lacks G94 G91.1 G40 G49 G53 G28 G4 M30)
+(and may not accept inch G20, see team_config.py omio epl-4f allowed_words;)
+(Fanuc-style or Haas controllers, which have no G91.1, and on Fanuc G4 P)
+(may be read as milliseconds; Carbide Motion, which rejects the combined)
+(modal line;)
+(GRBL, where G28 goes to the stored G28.1 point and G53 is unreliable.)
 
 (--- Modal Baseline ---)
 G90 G94 G91.1 G40 G49 G17

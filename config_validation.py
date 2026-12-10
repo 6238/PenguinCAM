@@ -22,7 +22,7 @@ import math
 
 import yaml
 
-from team_config import LENGTH_KEYS, parse_length
+from team_config import LENGTH_KEYS, RATE_KEYS, parse_length, parse_rate
 
 
 # Generous ceiling: a real config is a few KB. Anything larger is abuse or a YAML bomb.
@@ -103,6 +103,17 @@ def _validate_length(value, path):
         raise ConfigValidationError(f"Length at {path} is unreasonably large.")
 
 
+def _validate_rate(key, value, path):
+    """Ensure a feed-rate leaf given as a unit string ("1500mm/min") parses and, once
+    converted to IPM, sits inside that key's NUMERIC_BOUNDS."""
+    parsed = parse_rate(value)
+    if parsed is None:
+        raise ConfigValidationError(
+            f"Value at {path} is not a valid feed rate (e.g. 75, \"75ipm\", \"1500mm/min\").")
+    lo, hi = NUMERIC_BOUNDS[key]
+    _validate_number(parsed, lo, hi, path)
+
+
 def _check_leaf(key, value, child_path):
     """Run the numeric/length range check for a leaf, if the key is bounded. Raises
     ConfigValidationError on a bad value; a no-op for unbounded keys."""
@@ -135,6 +146,15 @@ def _walk(node, path, warnings, strict):
                             raise
                         drop.append(key)
                         warnings.append(f"Ignored invalid length at {child_path}; using the default instead.")
+                        continue
+                elif key in RATE_KEYS:
+                    try:
+                        _validate_rate(key, value, child_path)
+                    except ConfigValidationError:
+                        if strict:
+                            raise
+                        drop.append(key)
+                        warnings.append(f"Ignored invalid feed rate at {child_path}; using the default instead.")
                         continue
                 node[key] = _sanitize_string(value, child_path, warnings)
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
