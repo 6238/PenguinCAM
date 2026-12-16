@@ -8,7 +8,7 @@ A web-based tool for FRC robotics teams to automatically generate CNC G-code fro
 
 A ground-up rework, delivered as a **step wizard** (Setup → Parts → Layout → Preview) that runs both standalone (`/app`, DXF upload) and **embedded in the Onshape right-side panel** (`/onshape/element-panel`, live face-selection), sharing one codebase. Highlights:
 
-- **Multi-part job layout:** arrange several parts on one sheet → one G-code program. The parts' combined bounding box *is* the stock (machine size is a constraint; G54 origin = bbox lower-left). Drag to move, drag-handle rotate (45° snap), multi-select group move/rotate, flip (mirror), zoom.
+- **Multi-part job layout:** arrange several parts on one sheet → one G-code program. The parts' combined bounding box *is* the stock (machine size is a constraint; G54 origin = bbox lower-left). Drag to move, drag-handle rotate (45° snap), multi-select group move/rotate, flip (mirror), zoom. **Arrange automatically** packs the parts onto the machine (2D; in the browser, with [nest-pack](https://github.com/ItsJupiter21/nest-pack)), a tool diameter apart and pressed to one side so the stock stays small.
 - **2.5D fixes:** correct handling of islands / enclosed features (N-boundary polygon nesting) and stock thickness derived from the CAD layers.
 - **Onshape embedding:** popup OAuth with `SameSite=None; Secure` cookies, continuous face-selection, light/dark theme tied to Onshape's `?theme=`.
 - **Save:** split "Download Program / Send to Google Drive" button (Drive gated by config, remembers last choice).

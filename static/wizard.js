@@ -348,6 +348,7 @@
   }
 
   function gotoStep(name) {
+    if (name !== 'layout') stopArrange();   // keep the best so far; nothing moves behind the user's back
     state.step = name;
     renderStepbar();
     // Full-page grid mode shows all four steps at once (2x2) and just HIGHLIGHTS
@@ -779,6 +780,8 @@
     // mirroring the pattern, not by a user flip).
     var flipBtn = $('#btn-flip');
     if (flipBtn) { flipBtn.hidden = (state.mode === '2.5d' || state.mode === 'tubing'); flipBtn.disabled = state.selectedIds.length === 0; }
+    var arrangeBtn = $('#btn-arrange');
+    if (arrangeBtn) { arrangeBtn.hidden = state.mode !== '2d'; arrangeBtn.disabled = !arrangeRun && state.parts.length === 0; }
 
     // Theme-aware colors (read the CSS variables so the canvas matches light/dark).
     var col = {
@@ -997,6 +1000,7 @@
       selectedParts().forEach(function (p) { p.flipped = !p.flipped; });
       drawLayout();
     });
+    $('#btn-arrange').addEventListener('click', arrange);
     $('#btn-zoom-in').addEventListener('click', function () { state.zoom = Math.min(5, state.zoom * 1.25); refitView(); drawLayout(); });
     $('#btn-zoom-out').addEventListener('click', function () { state.zoom = Math.max(0.2, state.zoom / 1.25); refitView(); drawLayout(); });
   }
@@ -1021,6 +1025,165 @@
         'drag to move, drag the round handle to rotate (snaps to 45°). The dotted box is the stock; ' +
         'its lower-left is the G54 origin.';
     }
+  }
+
+  /* ------------------------------------------------------------- arrange */
+  // "Arrange automatically" (2D only): packs every part onto the machine with nest-pack
+  // (static/vendor/nest-pack/, built by its build.sh), in web workers, in the browser.
+  // nest-pack works in mm, turns counterclockwise and presses parts to the left (to the
+  // bottom on a tall machine), so the stock - the parts' bounding box - stays small.
+  // Each better layout it finds is applied as it comes; validateLayout() still judges it.
+  var NEST_PACK_URL = (function () {
+    var s = document.currentScript && document.currentScript.src;
+    return s ? new URL('vendor/nest-pack/nest-pack.js', s).href : '/static/vendor/nest-pack/nest-pack.js';
+  })();
+  var MM = 25.4;
+  var arrangeRun = null;   // { stop(), done } while a run is going
+
+  function setArrangeStatus(text) { var el = $('#arrange-status'); if (el) el.textContent = text; }
+
+  // A part in nest-pack's export format: its outline polygon in mm with its own box's
+  // lower-left at (0,0), plus (optionally) its holes and inner rings, which only matter
+  // to the export's checks: parts aren't put in other parts' holes, because
+  // validateLayout() would count that as an overlap.
+  function nestPart(part, withHoles) {
+    var pts = [];
+    part.outline.forEach(function (pt) {
+      var q = [pt[0] * MM, pt[1] * MM], last = pts[pts.length - 1];
+      if (!last || Math.abs(last[0] - q[0]) > 1e-6 || Math.abs(last[1] - q[1]) > 1e-6) pts.push(q);
+    });
+    if (pts.length > 1 && Math.abs(pts[0][0] - pts[pts.length - 1][0]) < 1e-6 &&
+        Math.abs(pts[0][1] - pts[pts.length - 1][1]) < 1e-6) pts.pop();
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    pts.forEach(function (q) {
+      minX = Math.min(minX, q[0]); maxX = Math.max(maxX, q[0]);
+      minY = Math.min(minY, q[1]); maxY = Math.max(maxY, q[1]);
+    });
+    function loop(ring) {
+      var out = [];
+      ring.forEach(function (q) { out.push(q[0] - minX, q[1] - minY, 0); });
+      return out;
+    }
+    var p = { id: String(part.id), copies: 1, w: maxX - minX, h: maxY - minY, up: 'any',
+              angles: [0, 90, 180, 270], check: part.name || ('part ' + part.id), outline: loop(pts) };
+    if (withHoles) {
+      var holes = (part.holes || []).map(function (h) {
+        var x = h.cx * MM - minX, y = h.cy * MM - minY, r = h.r * MM;
+        return [x - r, y, 1, x + r, y, 1];   // a circle: two half-circle arcs
+      });
+      (part.inner || []).forEach(function (ring) {
+        if (ring.length >= 3) holes.push(loop(ring.map(function (q) { return [q[0] * MM, q[1] * MM]; })));
+      });
+      if (holes.length) p.holes = holes;
+    }
+    return p;
+  }
+
+  function nestExport(withHoles) {
+    return {
+      format: 'nest-layout 4', units: 'mm',
+      settings: {
+        sheet: { width: state.machine.width * MM, height: state.machine.height * MM, margin: 0 },
+        distance: state.tool_diameter * MM,
+        maxSheets: 1,
+        partsInHoles: false,
+      },
+      parts: state.parts.map(function (p) { return nestPart(p, withHoles); }),
+    };
+  }
+
+  // Puts the parts where the layout says. Placed parts take its turn and flip, and sit
+  // at the centre of their placed box (nest-pack's box of the same polygon is
+  // PenguinCAM's footprint). Parts it left out go to the right of the arranged ones.
+  // Returns the names of the parts left out.
+  function applyArrangement(np, data, layout) {
+    var placed = {};
+    np.checkLayout(data, layout).placed.forEach(function (pl) { placed[pl.id] = pl; });
+    var left = [];
+    state.parts.forEach(function (part) {
+      var pl = placed[String(part.id)];
+      if (!pl) { left.push(part); return; }
+      part.rotation = ((Math.round(-pl.angle) % 360) + 360) % 360;   // nest-pack: CCW; here: CW
+      part.flipped = !!pl.flip;
+      part.cx = (pl.box.x0 + pl.box.x1) / 2 / MM;
+      part.cy = (pl.box.y0 + pl.box.y1) / 2 / MM;
+    });
+    var x = 0;
+    state.parts.forEach(function (q) { if (placed[String(q.id)]) x = Math.max(x, footprint(q).maxX + state.tool_diameter); });
+    left.forEach(function (part) {
+      var f = footprint(part);
+      part.cx = x + (f.maxX - f.minX) / 2;
+      part.cy = (f.maxY - f.minY) / 2;
+      x += (f.maxX - f.minX) + state.tool_diameter;
+    });
+    refitView();
+    drawLayout();
+    return left.map(function (p) { return p.name; });
+  }
+
+  function stopArrange() {
+    if (arrangeRun) arrangeRun.stop();
+  }
+
+  function arrange() {
+    if (arrangeRun) { stopArrange(); return; }   // the button reads "Stop" while it runs
+    if (state.mode !== '2d' || !state.parts.length) return;
+    var btn = $('#btn-arrange');
+    var parts = state.parts.slice();
+    var mine = null;   // this click's run, once it starts
+    var loading = arrangeRun = { stop: function () { arrangeRun = null; setArrangeStatus(''); btn.textContent = 'Arrange automatically'; } };
+    btn.textContent = 'Stop';
+    setArrangeStatus('Loading the arranger...');
+    dbg('arrange:start', { parts: parts.length });
+    import(NEST_PACK_URL).then(function (np) {
+      if (arrangeRun !== loading) return;   // stopped while loading
+      var data = null, withHoles = true;
+      var r = np.parseExport(nestExport(true));
+      if (r.error) {   // holes don't change the packing; without them it can still run
+        dbg('arrange:holes-refused', r.error);
+        withHoles = false;
+        r = np.parseExport(nestExport(false));
+      }
+      if (r.error) throw new Error(r.error);
+      data = r.data;
+      var cores = navigator.hardwareConcurrency || 4;
+      mine = np.startNesting(data, {
+        workers: Math.max(2, Math.min(4, cores - 1)),
+        quietMs: 5000,
+        createWorker: function () {
+          return new Worker(new URL('nest-pack-worker.js', NEST_PACK_URL), { type: 'module' });
+        },
+        onBest: function (best) {
+          if (arrangeRun !== mine || state.parts.length !== parts.length) return;
+          applyArrangement(np, data, best.layout);
+          setArrangeStatus('Arranging... ' + best.tries + ' tries (click Stop to keep this one)');
+        },
+        onProgress: function (p) {
+          if (arrangeRun === mine) setArrangeStatus('Arranging... ' + p.tries + ' tries');
+        },
+      });
+      arrangeRun = mine;
+      var cap = setTimeout(function () { mine.stop(); }, 30000);
+      return mine.done.then(function (res) {
+        clearTimeout(cap);
+        if (arrangeRun !== mine) return;
+        arrangeRun = null;
+        if (state.parts.length !== parts.length) { setArrangeStatus(''); return; }
+        var names = res.none ? state.parts.map(function (p) { return p.name; })
+          : res.layout ? applyArrangement(np, data, res.layout) : null;
+        dbg('arrange:done', { tries: res.tries, stopped: res.stopped, left: names, holes: withHoles });
+        if (names === null) setArrangeStatus('Stopped before the first arrangement.');
+        else if (names.length) setArrangeStatus("Doesn't fit on the machine: " + names.join(', ') + '.');
+        else setArrangeStatus('Arranged ' + state.parts.length + ' part' + (state.parts.length === 1 ? '' : 's') + '.');
+      });
+    }).catch(function (e) {
+      dbg('arrange:fail', String(e));
+      if (arrangeRun !== loading && arrangeRun !== mine) return;   // a later run is going
+      arrangeRun = null;
+      setArrangeStatus('Could not arrange: ' + (e && e.message ? e.message : e));
+    }).then(function () {
+      if (!arrangeRun) btn.textContent = 'Arrange automatically';
+    });
   }
 
   /* ------------------------------------------------------------- preview */
