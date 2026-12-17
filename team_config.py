@@ -7,6 +7,7 @@ is missing or incomplete.
 """
 
 import copy
+import math
 import re
 import yaml
 from typing import Optional, Dict, Any
@@ -47,6 +48,7 @@ LENGTH_KEYS = frozenset({
     'roughing_tool_edge', 'finishing_tool_edge', 'arc_advance', 'arc_radius',
     'ramp_start_clearance', 'max_slotting_depth', 'peck_drill_depth',  # materials
     'tab_width', 'tab_height',
+    'part_spacing', 'edge_margin',                               # machining.arrange
 })
 
 
@@ -658,6 +660,19 @@ class TeamConfig:
         it verbatim instead of a translated inch value. Bare numbers get an inch mark."""
         raw = self._raw_default_tool_diameter()
         return raw if isinstance(raw, str) else f'{raw}"'
+
+    def arrange_settings(self, machine_id: Optional[str] = None) -> Dict[str, Optional[float]]:
+        """The Layout step's "Arrange automatically" spacing for a machine, in inches:
+        `part_spacing` (between parts) and `edge_margin` (from the machine's edges), both
+        optional under the machine's `machining: arrange:`. None when unset (or negative):
+        the browser then uses 3x the tool diameter it has, which the user can change."""
+        node = self.get_machine_config(machine_id).get('machining') or {}
+        node = node.get('arrange') if isinstance(node, dict) else None
+        out = {}
+        for key in ('part_spacing', 'edge_margin'):
+            value = parse_length(node.get(key)) if isinstance(node, dict) else None
+            out[key] = value if value is not None and math.isfinite(value) and value >= 0 else None
+        return out
 
     # ========================================================================
     # Tube Facing Parameters

@@ -1033,6 +1033,8 @@
   // nest-pack works in mm, turns counterclockwise and presses parts to the left (to the
   // bottom on a tall machine), so the stock - the parts' bounding box - stays small.
   // Each better layout it finds is applied as it comes; validateLayout() still judges it.
+  // Parts are turned in 90 deg steps but never turned over: each keeps the user's flip.
+  // Nor are parts put in other parts' holes (validateLayout() counts that as an overlap).
   var NEST_PACK_URL = (function () {
     var s = document.currentScript && document.currentScript.src;
     return s ? new URL('vendor/nest-pack/nest-pack.js', s).href : '/static/vendor/nest-pack/nest-pack.js';
@@ -1042,14 +1044,26 @@
 
   function setArrangeStatus(text) { var el = $('#arrange-status'); if (el) el.textContent = text; }
 
+  // The spacing, in inches: the machine's `machining: arrange:` in the team config, else
+  // 3x the tool diameter. Parts never closer than the tool (validateLayout's minimum).
+  function arrangeSpacing() {
+    var cfg = ((CFG.machines || {})[state.machine_id] || {}).arrange || {};
+    var tool = state.tool_diameter;
+    return {
+      gap: Math.max(tool, cfg.part_spacing != null ? cfg.part_spacing : 3 * tool),
+      margin: cfg.edge_margin != null ? cfg.edge_margin : 3 * tool,
+    };
+  }
+
   // A part in nest-pack's export format: its outline polygon in mm with its own box's
-  // lower-left at (0,0), plus (optionally) its holes and inner rings, which only matter
-  // to the export's checks: parts aren't put in other parts' holes, because
-  // validateLayout() would count that as an overlap.
+  // lower-left at (0,0), mirrored if the user flipped it, plus (optionally) its holes and
+  // inner rings, which only matter to the export's checks.
   function nestPart(part, withHoles) {
+    var fx = part.flipped ? -1 : 1;   // mirror across X, as placedShape() does
+    function mm(pt) { return [fx * pt[0] * MM, pt[1] * MM]; }
     var pts = [];
     part.outline.forEach(function (pt) {
-      var q = [pt[0] * MM, pt[1] * MM], last = pts[pts.length - 1];
+      var q = mm(pt), last = pts[pts.length - 1];
       if (!last || Math.abs(last[0] - q[0]) > 1e-6 || Math.abs(last[1] - q[1]) > 1e-6) pts.push(q);
     });
     if (pts.length > 1 && Math.abs(pts[0][0] - pts[pts.length - 1][0]) < 1e-6 &&
@@ -1064,15 +1078,15 @@
       ring.forEach(function (q) { out.push(q[0] - minX, q[1] - minY, 0); });
       return out;
     }
-    var p = { id: String(part.id), copies: 1, w: maxX - minX, h: maxY - minY, up: 'any',
+    var p = { id: String(part.id), copies: 1, w: maxX - minX, h: maxY - minY, up: 'fixed',
               angles: [0, 90, 180, 270], check: part.name || ('part ' + part.id), outline: loop(pts) };
     if (withHoles) {
       var holes = (part.holes || []).map(function (h) {
-        var x = h.cx * MM - minX, y = h.cy * MM - minY, r = h.r * MM;
+        var c = mm([h.cx, h.cy]), x = c[0] - minX, y = c[1] - minY, r = h.r * MM;
         return [x - r, y, 1, x + r, y, 1];   // a circle: two half-circle arcs
       });
       (part.inner || []).forEach(function (ring) {
-        if (ring.length >= 3) holes.push(loop(ring.map(function (q) { return [q[0] * MM, q[1] * MM]; })));
+        if (ring.length >= 3) holes.push(loop(ring.map(mm)));
       });
       if (holes.length) p.holes = holes;
     }
@@ -1080,11 +1094,12 @@
   }
 
   function nestExport(withHoles) {
+    var sp = arrangeSpacing();
     return {
       format: 'nest-layout 4', units: 'mm',
       settings: {
-        sheet: { width: state.machine.width * MM, height: state.machine.height * MM, margin: 0 },
-        distance: state.tool_diameter * MM,
+        sheet: { width: state.machine.width * MM, height: state.machine.height * MM, margin: sp.margin * MM },
+        distance: sp.gap * MM,
         maxSheets: 1,
         partsInHoles: false,
       },
@@ -1092,7 +1107,7 @@
     };
   }
 
-  // Puts the parts where the layout says. Placed parts take its turn and flip, and sit
+  // Puts the parts where the layout says. Placed parts take its turn (keeping their flip) and sit
   // at the centre of their placed box (nest-pack's box of the same polygon is
   // PenguinCAM's footprint). Parts it left out go to the right of the arranged ones.
   // Returns the names of the parts left out.
@@ -1104,7 +1119,6 @@
       var pl = placed[String(part.id)];
       if (!pl) { left.push(part); return; }
       part.rotation = ((Math.round(-pl.angle) % 360) + 360) % 360;   // nest-pack: CCW; here: CW
-      part.flipped = !!pl.flip;
       part.cx = (pl.box.x0 + pl.box.x1) / 2 / MM;
       part.cy = (pl.box.y0 + pl.box.y1) / 2 / MM;
     });

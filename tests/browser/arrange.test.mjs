@@ -9,6 +9,9 @@
 // that the scattered layout is refused, arranges it, and then:
 //   - validateLayout() passes: Next leaves the Layout step without its "Fix the layout" alert;
 //   - the server agrees: /process-job generates the G-code, and its stock fits the machine;
+//   - in the job sent: no part turned over, turns in 90 deg steps, every two parts at least
+//     3 tool diameters apart (the default spacing), and the stock 3 tool diameters inside
+//     the machine on each side (the default edge margin);
 //   - the stock stays small: its area against the parts' area is printed (and must be >= 50 %).
 // Then it adds test_part.dxf, which is bigger than the machine, and checks that it is named.
 //
@@ -94,6 +97,7 @@ let seq = 0;
 const pending = new Map();
 const dialogs = [];
 const outlines = [];
+let jobRequest = null;
 const exceptions = [];
 ws.onmessage = async (ev) => {
   const m = JSON.parse(ev.data);
@@ -105,6 +109,8 @@ ws.onmessage = async (ev) => {
     cdp("Page.handleJavaScriptDialog", { accept: true });
   } else if (m.method === "Network.responseReceived" && m.params.response.url.endsWith("/part-outline")) {
     outlines.push(m.params.requestId);
+  } else if (m.method === "Network.requestWillBeSent" && m.params.request.url.endsWith("/process-job")) {
+    jobRequest = m.params.requestId;
   } else if (m.method === "Runtime.exceptionThrown") {
     exceptions.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
   }
@@ -148,6 +154,26 @@ async function arrange() {
   await until(`document.querySelector('#btn-arrange').textContent === 'Arrange automatically'`, "the arranging to end", 90000);
   return text("#arrange-status");
 }
+// A part's outline where the job puts it: turned over if mirror, turned clockwise, its box's
+// lower left at (place_x, place_y), as the server does.
+function placed(o, { place_x, place_y, rotation, mirror }) {
+  const a = (-rotation * Math.PI) / 180, f = mirror ? -1 : 1;
+  const pts = o.outline.map(([x, y]) => [f * x * Math.cos(a) - y * Math.sin(a), f * x * Math.sin(a) + y * Math.cos(a)]);
+  const x0 = Math.min(...pts.map((p) => p[0])), y0 = Math.min(...pts.map((p) => p[1]));
+  return pts.map(([x, y]) => [x - x0 + place_x, y - y0 + place_y]);
+}
+function segDist([ax, ay], [bx, by], [px, py]) {
+  const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+  const t = l ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l)) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+// The smallest distance between two outlines (parts here never overlap: validateLayout checked).
+function polyGap(A, B) {
+  let d = Infinity;
+  for (const [P, Q] of [[A, B], [B, A]])
+    for (let i = 0; i < P.length; i++) for (const q of Q) d = Math.min(d, segDist(P[i], P[(i + 1) % P.length], q));
+  return d;
+}
 // The area of an outline from /part-outline, less its round holes (sq in).
 function partArea(o) {
   let a = 0;
@@ -165,7 +191,8 @@ try {
   await until(`document.querySelector('#stepbar li.active')?.getAttribute('data-step') === 'parts'`, "the Parts step");
   for (const f of job) { log("upload", f); await upload(f); }
   const bodies = await Promise.all(outlines.map((requestId) => cdp("Network.getResponseBody", { requestId })));
-  const area = bodies.map((b) => partArea(JSON.parse(b.body))).reduce((s, a) => s + a, 0);
+  const shapes = bodies.map((b) => JSON.parse(b.body));
+  const area = shapes.map(partArea).reduce((s, a) => s + a, 0);
 
   await click("#btn-next");
   assert.equal(await step(), "layout");
@@ -195,6 +222,19 @@ try {
   console.log(`arranged ${job.length} parts in ${seconds} s: stock ${sw} x ${sh}" on a ${mw} x ${mh}" machine, ` +
     `parts ${area.toFixed(1)} sq in = ${(100 * fill).toFixed(0)} % of the stock`);
   assert.ok(fill >= 0.5, "the parts fill at least half the stock");
+
+  const tool = 4 / 25.4;   // the default tool, 4 mm
+  const post = (await cdp("Network.getRequestPostData", { requestId: jobRequest })).postData;
+  const sent = JSON.parse(post.match(/name="job"\r\n\r\n([^\r]*)\r\n/)[1]);
+  assert.equal(sent.parts.length, job.length);
+  assert.ok(sent.parts.every((p) => !p.mirror), "no part is turned over");
+  assert.ok(sent.parts.every((p) => p.rotation % 90 === 0), "turns are 90 deg steps");
+  const polys = sent.parts.map((p) => placed(shapes[p.file_index], p));
+  let least = Infinity;
+  for (let i = 0; i < polys.length; i++) for (let j = i + 1; j < polys.length; j++) least = Math.min(least, polyGap(polys[i], polys[j]));
+  assert.ok(least >= 3 * tool - 1e-4, `the closest parts are ${least.toFixed(4)}" apart, at least 3 tool diameters`);
+  assert.ok(sw <= mw - 6 * tool + 1e-3 && sh <= mh - 6 * tool + 1e-3, "the stock keeps the edge margin");
+  console.log(`closest parts ${least.toFixed(3)}" apart (3 x tool = ${(3 * tool).toFixed(3)}"), no flips`);
   await shot("3-preview");
 
   // A part bigger than the machine (test_part.dxf is 50.8 x 201.7 in) is named, and the layout is refused.

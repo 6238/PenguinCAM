@@ -68,6 +68,12 @@ machines:
 
     # General machining preferences
     machining:
+      # Layout step, "Arrange automatically" (2D). Both optional; each defaults to
+      # 3x the tool diameter. Units allowed, e.g. "12mm"; plain numbers are inches.
+      # arrange:
+      #   part_spacing: 0.5             # Smallest gap between two parts (at least the tool)
+      #   edge_margin: 0.5              # Kept clear along the machine's edges
+
       # Z-axis reference system
       z_reference:
         sacrifice_board_depth: 0.008    # How far to cut into sacrifice board (inches)
