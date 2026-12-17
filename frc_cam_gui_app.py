@@ -542,6 +542,7 @@ def _app_template_context(force_defaults=False):
             'y_max': md.get('machine_y_max'),
             'tool': md.get('default_tool_diameter'),
             'tool_text': md.get('default_tool_diameter_text'),
+            'arrange': team_config.arrange_settings(mid),
             'materials': [
                 {'id': matid, 'name': m.get('name') or matid}
                 for matid, m in mats.items() if matid != 'aluminum_tube'
