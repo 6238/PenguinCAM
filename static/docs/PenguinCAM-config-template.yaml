@@ -56,9 +56,12 @@ machines:
         y: -0.5     # Y position when parking (machine coords)
         z: -0.5     # Z position for safe clearance (machine coords, negative = below home)
 
-      # Coordinate systems
-      standard_work_offset: "G54"       # Work offset for standard operations
-      tube_jig_work_offset: "G55"       # Work offset for tube jig operations
+      # OPTIONAL work coordinate system for TUBE jobs. Omit for the default (G54):
+      # zero G54 to the tube for each job, exactly like flat work. Set an alternate
+      # fixed WCS (G54-G59) only for a PERMANENTLY-FIXTURED tube jig, and set that
+      # WCS's zero in your controller first (e.g. G10 L2 P2 for G55); an unset WCS
+      # sits at machine zero and will cut in the wrong place. Flat jobs always use G54.
+      # tube_work_coordinate_system: "G55"
 
       coolant: "Air"                    # Air, Flood, Mist, None
 
@@ -213,8 +216,7 @@ machines:
         y: 23.5
         z: -0.5     # Z position for safe clearance (machine coords, negative = below home)
 
-      standard_work_offset: "G54"
-      tube_jig_work_offset: "G55"
+      # tube_work_coordinate_system: "G55"   # optional; see omio_x8 above
 
       coolant: "Air"
 

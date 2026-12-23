@@ -285,6 +285,30 @@
         <pre><code>machine:
   coolant: "Air"   # Air/Mist -> M7 (e.g. air blast), Flood -> M8, off -> M9; None/omit -> nothing</code></pre>
 
+        <h3>Tube Work Coordinate System &mdash; optional</h3>
+        <p>
+            By default, tube jobs run in <strong>G54</strong>, just like flat work: you zero G54 to the
+            tube for each job. If your tube jig is <strong>permanently fixtured</strong> on the machine,
+            you can give it its own fixed work coordinate system so its zero persists while G54 stays
+            your per-stock flat zero:
+        </p>
+        <pre><code>machine:
+  tube_work_coordinate_system: "G55"   # G54-G59; omit for the default (G54)</code></pre>
+        <p>
+            Tube programs then switch to that WCS and reset to G54 at the end. Flat and 2.5D jobs always
+            use G54. Only <code>G54</code>&ndash;<code>G59</code> are accepted; any other value falls back to G54.
+        </p>
+        <div class="warning-box info-box">
+            <div class="info-icon">⚠️</div>
+            <div>
+                <strong>Set the jig's zero in your controller first.</strong> The program only selects the
+                WCS; it doesn't set it. Zero it to the jig in your sender (or with <code>G10 L2 P2 ...</code>
+                for G55). An unset WCS usually sits at machine zero, and the tube will be cut in the
+                wrong place. Older versions of the template listed <code>standard_work_offset</code> and
+                <code>tube_jig_work_offset</code>. PenguinCAM never read those keys, so remove them.
+            </div>
+        </div>
+
         <h3>Default Tool</h3>
         <p>
             Set the default tool diameter that appears when loading a new part. You can specify it in metric or

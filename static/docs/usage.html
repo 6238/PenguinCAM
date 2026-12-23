@@ -353,6 +353,12 @@
             <li>X=0, Y=0 at the bottom-left corner of the stock</li>
             <li>Z=0 at the top of the sacrifice board (not the stock top)</li>
         </ul>
+        <p>
+            Tube jobs also use G54 by default; zero it to the tube for each job, as the program's setup
+            comments describe. If you have a permanently-fixtured tube jig with its own work offset
+            (for example G55), set <code>machine.tube_work_coordinate_system</code> in your team config. See
+            <a href="configuration.html">Configuration</a>.
+        </p>
 
         <h2>Troubleshooting</h2>
 
