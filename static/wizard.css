@@ -84,6 +84,16 @@ html, body {
 #stepbar li.active { color: var(--accent-ink); background: var(--accent); }
 #stepbar li.active:hover { background: var(--accent); color: var(--accent-ink); }
 
+/* Stepbar + Guided-mode toggle share one row; the toggle wraps under on narrow widths. */
+.stepbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.stepbar-row #stepbar { margin-top: 8px; }
+.guided-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-top: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none;
+}
+.guided-toggle[hidden] { display: none; }
+.guided-toggle input { margin: 0; accent-color: var(--accent); }
+
 #wiz-body { flex: 1; overflow-y: auto; padding: 14px; }
 
 #wiz-summary {
@@ -106,8 +116,9 @@ html, body {
 
 /* ---- Full-page grid mode (upload only): all four steps at once, 2x2 ----
    Setup upper-left, Parts lower-left, Layout upper-right, Preview lower-right.
-   The current step is highlighted; transitions still fire per-step side effects
-   (JS gotoStep), so a quadrant stays incomplete until you navigate to it. The
+   Guided mode highlights the current step and locks the rest (.locked + inert);
+   free-form unlocks all four. Transitions still fire per-step side effects (JS
+   gotoStep), so in guided mode a quadrant stays incomplete until you reach it. The
    narrow Onshape panel never gets the .grid class, so it keeps the single-step
    wizard. The running decisions summary is redundant here (all steps visible). */
 #wizard.grid #wiz-summary { display: none; }
@@ -136,6 +147,21 @@ html, body {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent) inset;
 }
+/* Guided mode: every quadrant except the current one is locked. JS also sets `inert`
+   (no focus, no clicks, skipped by screen readers); pointer-events is the fallback for
+   browsers without inert. Dimmed, not hidden, so you can still see what's coming. */
+#wizard.grid .step.locked {
+  opacity: 0.42;
+  filter: grayscale(0.35);
+  pointer-events: none;
+  user-select: none;
+}
+/* The layout canvas fills the rest of its quadrant instead of keeping a fixed 3:2 box
+   that overflowed the cell (half the part sat below the fold, so a "centered" part
+   looked off-center). JS sizes the canvas bitmap to this box (syncLayoutCanvasSize). */
+#wizard.grid .step[data-step="layout"] { display: flex; flex-direction: column; }
+#wizard.grid .step[data-step="layout"] > * { flex: none; }
+#wizard.grid .step[data-step="layout"] > #layout-canvas { flex: 1 1 auto; height: 0; min-height: 160px; }
 /* Narrow full-page widths: fall back to a single column, all steps still shown. */
 @media (max-width: 900px) {
   #wizard.grid #wiz-body {
@@ -145,6 +171,8 @@ html, body {
     overflow-y: auto;
   }
   #wizard.grid .step[data-step] { grid-column: 1; grid-row: auto; }
+  /* Cells are content-height here, so give the canvas its own shape. */
+  #wizard.grid .step[data-step="layout"] > #layout-canvas { flex: none; height: auto; aspect-ratio: 3 / 2; }
 }
 
 .field { display: block; margin: 0 0 14px; }
@@ -182,7 +210,8 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
   font: inherit;
   cursor: pointer;
 }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn:disabled,
+.btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .btn.small { padding: 4px 8px; font-size: 12px; }
 
@@ -221,6 +250,14 @@ fieldset.field { border: 1px solid var(--line); border-radius: 6px; padding: 8px
 .part-item .meta { flex: 1; min-width: 0; }
 .part-item .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .part-item .dims { color: var(--muted); font-size: 12px; }
+/* Per-part drawing-unit picker + note. Amber = unitless file still needs a choice. */
+.part-item .units-row { margin-top: 4px; }
+.part-item .units-select { font-size: 12px; padding: 2px 4px; max-width: 100%; }
+.part-item .units-select.needs-choice { border-color: #d29922; outline: 1px solid #d29922; }
+.part-item .units { font-size: 11px; color: var(--muted); }
+.part-item .units.assumed { color: #d29922; }
+#btn-generate { margin-bottom: 8px; }
+#btn-generate[hidden] { display: none; }
 .part-item .remove { color: var(--danger); background: none; border: none; cursor: pointer; font-size: 18px; }
 
 #layout-info {

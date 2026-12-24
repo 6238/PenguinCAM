@@ -11,6 +11,8 @@ import re
 import yaml
 from typing import Optional, Dict, Any
 
+from gcode_hygiene import normalize_allowed_words
+
 
 # =============================================================================
 # LENGTH PARSING (units in config values)
@@ -83,15 +85,59 @@ def parse_length(value):
     return number * factor
 
 
+# Leaf keys whose values are feed RATES. Like lengths, a bare number keeps its historical
+# meaning (inches per minute), but a string may carry a unit so a metric shop can write
+# what it means: "1500mm/min", "25 mm/s", "75ipm". Without this, a metric team writing
+# feed_rate: 1500 (meaning mm/min) silently got 1500 IPM - 25x too fast.
+RATE_KEYS = frozenset({
+    'feed_rate', 'ramp_feed_rate', 'plunge_rate', 'traverse_rate', 'approach_rate',
+})
+
+# Rate unit -> inches per minute. Spaces are removed before lookup ("mm / min" works).
+_RATE_TO_IPM = {
+    '': 1.0, 'ipm': 1.0, 'in/min': 1.0, 'inch/min': 1.0, 'inches/min': 1.0, '"/min': 1.0,
+    'ips': 60.0, 'in/s': 60.0, 'in/sec': 60.0,
+    'mm/min': 1 / 25.4, 'mmpm': 1 / 25.4, 'mm/s': 60 / 25.4, 'mm/sec': 60 / 25.4,
+    'cm/min': 1 / 2.54, 'm/min': 1 / 0.0254, 'm/s': 60 / 0.0254,
+    'ft/min': 12.0, 'fpm': 12.0,
+}
+
+
+def parse_rate(value):
+    """Parse a possibly-unit-bearing feed rate into inches per minute, or None.
+
+    Numbers pass through as IPM (backward compatible). Strings may carry a unit such as
+    "1500mm/min", "25 mm/s", "75ipm", "75 in/min". Only positive rates are valid.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        rate = float(value)
+    else:
+        m = _DECIMAL_RE.match(str(value).strip().lower())
+        if not m:
+            return None
+        factor = _RATE_TO_IPM.get(m.group(2).replace(' ', ''))
+        if factor is None:
+            return None
+        rate = float(m.group(1)) * factor
+    return rate if rate > 0 else None
+
+
 def _normalize_lengths(node):
-    """Recursively convert unit-string length values (on LENGTH_KEYS) to inch floats,
-    in place. Numbers and non-length strings are left untouched."""
+    """Recursively convert unit-string length values (on LENGTH_KEYS) to inch floats and
+    unit-string feed rates (on RATE_KEYS) to IPM floats, in place. Numbers and other
+    strings are left untouched."""
     if isinstance(node, dict):
         for key, value in node.items():
             if isinstance(value, (dict, list)):
                 _normalize_lengths(value)
             elif isinstance(value, str) and key in LENGTH_KEYS:
                 parsed = parse_length(value)
+                if parsed is not None:
+                    node[key] = parsed
+            elif isinstance(value, str) and key in RATE_KEYS:
+                parsed = parse_rate(value)
                 if parsed is not None:
                     node[key] = parsed
     elif isinstance(node, list):
@@ -256,6 +302,167 @@ def extract_drive_folder_id(folder_value: Optional[str]) -> Optional[str]:
 
     # Otherwise assume it's already just the ID
     return folder_value
+
+
+# =============================================================================
+# CONTROLLER G-CODE DIALECTS
+# Each profile overrides the controller-specific words the post-processor emits.
+# "default" reproduces the historical output exactly; a machine whose
+# machine.controller matches a profile name (or alias, case-insensitive) gets that
+# profile, and an optional per-machine `machine.gcode:` YAML block overlays any of
+# these keys on top (an explicit null means "omit that line").
+# =============================================================================
+
+CONTROLLER_PROFILES = {
+    'default': {
+        'modal_setup': [
+            'G17  ; XY plane',
+            'G94  ; Feed per minute',
+            'G91.1  ; Arc centers incremental, IJK relative to start point',
+            'G40  ; Cutter comp cancel',
+            'G49  ; Tool length comp cancel',
+            'G90  ; Absolute positioning',
+        ],
+        'spindle_on': 'S{rpm} M3',   # {rpm} is replaced with the spindle speed
+        'dwell': True,                # False -> no G4 spindle/pause dwell lines
+        'coolant_mist': 'M7',         # coolant Air/Mist on-code; null -> none
+        'coolant_flood': 'M8',        # coolant Flood on-code; null -> none
+        'coolant_off': 'M9',          # null -> no coolant-off line
+        'program_pause': 'M0',        # null -> controller cannot pause (error if needed)
+        'program_end': 'M30',         # null -> no program-end line
+        'canned_drill_cycles': True,  # False -> expand G83 peck drill into G0/G1, no G80
+        'g53_park': True,             # False -> never emit G53 park, even with park_position
+        'allowed_words': None,        # None -> no word check; a list means enforce (fail loud)
+        # 'inch' -> G20 program (historical output). 'mm' -> the same program converted
+        # to G21 at the exit (gcode_hygiene.convert_program_to_mm), for controllers that
+        # cannot run inch, e.g. Omio EPL-4F boxes bought before March 2021.
+        'output_units': 'inch',
+    },
+    # Omio EPL-4F (EPL-Offline-4F box, used on several Omio machines - this profile is
+    # controller-specific, not machine-specific). Official FAQ/tables:
+    # https://www.omiocnc.com/tech-epl-offline.html - supports only G0 G1 G2 G3 G17 G18
+    # G19 G20 G21 G54-G59 G81 G82 G83 G90 G91 G98 G99 (G83 takes I, not Q, for peck
+    # depth) and M0 M3 M5 M8 M9 M10 M11 - no G94, G91.1, G40, G49, G4, G53, G80, M7,
+    # M30, and no S word in the official list (spindle speed is set at the controller;
+    # if a given box accepts S, override spindle_on: "S{rpm} M3"). M0 IS supported per
+    # the FAQ ("M0 pause / M5 spindle stop ... press start ... program continues").
+    'omio epl-4f': {
+        'modal_setup': [
+            'G17  ; XY plane',
+            'G90  ; Absolute positioning',
+        ],
+        'spindle_on': 'M3',
+        'dwell': False,
+        'coolant_mist': None,
+        'coolant_flood': 'M8',
+        'coolant_off': 'M9',
+        'program_pause': 'M0',
+        'program_end': None,
+        # EPL-4F has no G80 and its G83 uses I (not Q) for peck depth, so peck
+        # drilling is emitted as an expanded G0/G1 loop instead of a canned cycle.
+        'canned_drill_cycles': False,
+        'g53_park': False,
+        # Official EPL-Offline-4F command tables + FAQ (M0), no S word.
+        'allowed_words': [
+            'G0', 'G1', 'G2', 'G3', 'G17', 'G18', 'G19', 'G20', 'G21',
+            'G54', 'G55', 'G56', 'G57', 'G58', 'G59',
+            'G81', 'G82', 'G83', 'G90', 'G91', 'G98', 'G99',
+            'M0', 'M3', 'M5', 'M8', 'M9', 'M10', 'M11',
+        ],
+    },
+}
+
+CONTROLLER_PROFILE_ALIASES = {
+    'omio epl4f': 'omio epl-4f',
+    'epl-4f': 'omio epl-4f',
+    'epl4f': 'omio epl-4f',
+    'epl-offline-4f': 'omio epl-4f',
+    'omio epl-offline-4f': 'omio epl-4f',
+    'omio-epl-4f': 'omio epl-4f',
+    'epl 4f': 'omio epl-4f',
+}
+
+# Dialect keys that hold a single G-code word (or None = omit that line).
+DIALECT_CODE_STRING_KEYS = (
+    'spindle_on', 'coolant_mist', 'coolant_flood', 'coolant_off',
+    'program_pause', 'program_end',
+)
+
+# Dialect keys that hold a boolean flag.
+DIALECT_BOOL_KEYS = ('dwell', 'canned_drill_cycles', 'g53_park')
+
+# output_units spellings -> canonical value. Anything else keeps the profile value
+# (same forgiving rule as the other keys: a typo never changes the output units).
+OUTPUT_UNITS_ALIASES = {
+    'inch': 'inch', 'in': 'inch', 'inches': 'inch', 'imperial': 'inch', 'g20': 'inch',
+    'mm': 'mm', 'millimeter': 'mm', 'millimeters': 'mm', 'metric': 'mm', 'g21': 'mm',
+}
+
+
+def _parse_output_units(value):
+    """Canonical 'inch'/'mm' for a recognized spelling, else None (keep profile value)."""
+    if not isinstance(value, str):
+        return None
+    return OUTPUT_UNITS_ALIASES.get(value.strip().lower())
+
+
+def _clean_dialect_string(value):
+    """Normalize a dialect code string: collapse any run of CR/LF into a single space and
+    strip the ends, leaving intra-line spacing untouched. Returns None for None or any
+    non-string (the caller decides whether None means "omit" or "invalid")."""
+    if value is None or not isinstance(value, str):
+        return None
+    return re.sub(r'[\r\n]+', ' ', value).strip()
+
+
+def _parse_dialect_bool(value):
+    """Parse a dialect bool: real bools pass through; strings "true"/"yes"/"false"/"no"
+    (case-insensitive) are accepted. Returns None for anything else (keep profile value)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ('true', 'yes'):
+            return True
+        if text in ('false', 'no'):
+            return False
+    return None
+
+
+def _clean_dialect_allowed_words(value, fallback):
+    """Normalize an allowed_words override: None disables the check entirely (also for
+    a profile that ships a list); a list of entry strings, or a single string of words
+    separated by spaces/commas (for pasting a manual's list). Entries are normalized
+    later by normalize_allowed_words; invalid entries are dropped there, and an empty
+    result still means "enforce" (fail closed). Any other type keeps the profile value."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [w for w in re.split(r'[,\s]+', value) if w]
+    if isinstance(value, list):
+        return value
+    return copy.deepcopy(fallback)
+
+
+def _clean_dialect_modal_setup(value, fallback):
+    """Normalize a modal_setup override: a list -> string items kept (CR/LF collapsed,
+    empty/whitespace-only and non-string items dropped); a single string -> one-item
+    list; None -> [] (omit all modal lines); any other type -> the profile value."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = _clean_dialect_string(value)
+        return [cleaned] if cleaned else []
+    if isinstance(value, list):
+        cleaned = []
+        for item in value:
+            if not isinstance(item, str):
+                continue  # non-string items (null, numbers, dicts) are dropped
+            text = _clean_dialect_string(item)
+            if text:
+                cleaned.append(text)
+        return cleaned
+    return copy.deepcopy(fallback)
 
 
 class TeamConfig:
@@ -546,6 +753,65 @@ class TeamConfig:
         """Machine coolant type (Air, Flood, Mist) or None. Opt-in: no value -> no coolant
         M-codes are emitted (portable across controllers)."""
         return self._get('machine', 'coolant')
+
+    @property
+    def gcode_dialect(self) -> Dict[str, Any]:
+        """Resolved controller G-code dialect for the active machine, as a plain dict.
+
+        Starts from the "default" profile (which reproduces the historical output
+        byte-for-byte), overlays the profile matching `machine.controller`
+        (case-insensitive name or alias, e.g. "Omio EPL-4F"), then overlays any keys
+        from the optional per-machine `machine.gcode:` YAML block. Unknown keys are
+        ignored; a key explicitly set to null means "omit that line" (checked with
+        `in`, so _get's null-fallback semantics do not resurrect the default), except
+        `spindle_on`, which may never be omitted (null/empty keeps the profile value).
+        Override values are type-checked: code-string keys accept str or None, bool
+        keys accept bools or "true"/"false"/"yes"/"no" strings, output_units accepts
+        "inch"/"mm" (or in/inches/imperial/G20, millimeters/metric/G21), and modal_setup accepts
+        a list of strings, a single string, or null; any other type is ignored in favor
+        of the profile value.
+        """
+        dialect = copy.deepcopy(CONTROLLER_PROFILES['default'])
+
+        controller = str(self.machine_controller or '').strip().lower()
+        profile = controller if controller in CONTROLLER_PROFILES \
+            else CONTROLLER_PROFILE_ALIASES.get(controller)
+        if profile:
+            for key, value in CONTROLLER_PROFILES[profile].items():
+                dialect[key] = copy.deepcopy(value)
+
+        overrides = self._get('machine', 'gcode', default=None)
+        if isinstance(overrides, dict):
+            for key in dialect:
+                if key not in overrides:
+                    continue
+                value = overrides[key]
+                if key == 'modal_setup':
+                    dialect[key] = _clean_dialect_modal_setup(value, dialect[key])
+                elif key == 'allowed_words':
+                    dialect[key] = _clean_dialect_allowed_words(value, dialect[key])
+                elif key == 'output_units':
+                    parsed = _parse_output_units(value)
+                    if parsed is not None:
+                        dialect[key] = parsed
+                elif key in DIALECT_BOOL_KEYS:
+                    parsed = _parse_dialect_bool(value)
+                    if parsed is not None:
+                        dialect[key] = parsed
+                    # anything else: not a bool we understand, keep the profile value
+                elif key in DIALECT_CODE_STRING_KEYS:
+                    cleaned = _clean_dialect_string(value)
+                    if cleaned is None and value is not None:
+                        continue  # wrong type (e.g. a number): keep the profile value
+                    if key == 'spindle_on' and not cleaned:
+                        continue  # spindle_on may NOT be omitted: null/empty keeps profile
+                    dialect[key] = cleaned
+                # unknown keys never reach here (loop is over known dialect keys)
+
+        # Store allowed_words normalized (sorted tuple); None stays None (no check).
+        if dialect.get('allowed_words') is not None:
+            dialect['allowed_words'] = normalize_allowed_words(dialect['allowed_words'])
+        return dialect
 
     @property
     def tube_work_coordinate_system(self) -> str:
@@ -890,8 +1156,11 @@ CONFIG_TEMPLATE = """# PenguinCAM Team Configuration
 # UNITS: Dimensions default to inches, but you may add a unit to any dimension
 # value (quote it so YAML reads it as text): e.g. diameter: "4mm", x_max: "600mm",
 # width: "0.25in", or a fraction like "1/8". Supported units: in/", mm, cm, m, ft/', yd.
-# A plain number (no quotes/unit) is inches. Non-dimension values (feed rates, RPM,
-# angles, ratios) are always plain numbers.
+# A plain number (no quotes/unit) is inches. Feed rates are IPM as plain numbers, or
+# may carry a unit the same way: feed_rate: "1500mm/min" (also mm/s, m/min, ipm,
+# in/min). Metric shop? Write units on every length and feed so nothing is read as
+# inches by mistake. Other values (RPM, angles, ratios) are always plain numbers.
+# Program OUTPUT units are separate: see machine.gcode.output_units below.
 
 # =============================================================================
 # TEAM INFORMATION
@@ -935,6 +1204,30 @@ machine:
   # are emitted. OMIT this line (or use None) on controllers without coolant M-codes
   # (stock GRBL rejects M7 unless compiled in). Air keeps an air-blast on/off.
   coolant: "Air"
+
+  # OPTIONAL controller G-code dialect overrides. The dialect is picked automatically
+  # from `controller` above (e.g. "Omio EPL-4F", per https://www.omiocnc.com/tech-epl-offline.html:
+  # M0 pauses are supported, but no S word - set spindle speed at the controller and set
+  # controller parameter #115 to "in" for inch output; boxes bought before March 2021
+  # can't run inch, so give those output_units: "mm"); this block tweaks individual words
+  # on top of it. All keys optional; a null value omits that line entirely. See
+  # docs/ASSUMPTIONS.md, "Controller G-code dialect".
+  # gcode:
+  #   modal_setup: ["G17  ; XY plane", "G94  ; Feed per minute", "G91.1  ; Arc centers incremental, IJK relative to start point", "G40  ; Cutter comp cancel", "G49  ; Tool length comp cancel", "G90  ; Absolute positioning"]
+  #   spindle_on: "S{rpm} M3"     # {rpm} = spindle speed; "M3" on controllers with no S word
+  #   dwell: true                 # false omits every G4 dwell line
+  #   coolant_mist: "M7"           # coolant Air/Mist on-code; null -> none
+  #   coolant_flood: "M8"          # coolant Flood on-code; null -> none
+  #   coolant_off: "M9"            # null -> no coolant-off line
+  #   program_pause: "M0"          # null -> controller cannot pause (jobs needing a pause fail with an error)
+  #   program_end: "M30"           # null -> no program-end line
+  #   canned_drill_cycles: true    # false -> expand G83 peck drill into G0/G1, no G80
+  #   g53_park: true               # false -> never emit G53, even with park_position
+  #   allowed_words: null          # list (or space/comma-separated string) of allowed G/M/S/T
+  #                                # words; offending words FAIL generation; null = no check
+  #   output_units: "inch"         # "mm" -> metric G21 programs, for any controller that is
+  #                                # mm-only or that you run in mm (e.g. Omio EPL-4F boxes
+  #                                # bought before March 2021)
 
 # =============================================================================
 # GENERAL MACHINING PREFERENCES
